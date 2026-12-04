@@ -441,3 +441,95 @@ test('an existing skill is skipped, not reported as a conflict', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('installed third-party bundles with null installTarget fall back to source or name@version', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const payload = makePayload()
+  payload.profile.plugins = []
+  payload.profile.inserts = []
+  payload.profile.configs = []
+  payload.profile.settings = []
+  payload.skills = { skills: [] }
+  payload.workspaces = []
+  payload.profile.dependencies = {
+    'local-dep-only': 'link:/Users/me/local-dep-only',
+  }
+  payload.profile.bundles = [
+    {
+      name: 'dsh-mnemon',
+      version: '0.5.34',
+      official: false,
+      availability: 'profile',
+      enabled: true,
+      installed: true,
+      source: 'dsh-mnemon@^0.5.34',
+      installTarget: null,
+    },
+    {
+      name: 'dsh-purge-community',
+      version: '1.0.0',
+      official: false,
+      availability: 'profile',
+      enabled: true,
+      installed: true,
+      source: 'https://example.com/dsh-purge-community-1.0.0.tgz',
+      installTarget: null,
+    },
+    {
+      name: 'dsh-no-source',
+      version: '2.1.0',
+      official: false,
+      availability: 'profile',
+      enabled: true,
+      installed: true,
+      source: null,
+      installTarget: null,
+    },
+    {
+      name: 'local-source-plugin',
+      version: '0.1.0',
+      official: false,
+      availability: 'profile',
+      enabled: true,
+      installed: true,
+      source: 'link:/Users/me/local-source-plugin',
+      installTarget: null,
+    },
+    {
+      name: 'local-dep-only',
+      version: '0.2.0',
+      official: false,
+      availability: 'profile',
+      enabled: true,
+      installed: true,
+      source: null,
+      installTarget: null,
+    },
+  ]
+  try {
+    const built = await buildPlan(makeCtx(profileDir), {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.deepEqual(
+      built.actions.installs.map((item) => [item.name, item.spec]),
+      [
+        ['dsh-mnemon', 'dsh-mnemon@^0.5.34'],
+        ['dsh-purge-community', 'https://example.com/dsh-purge-community-1.0.0.tgz'],
+        ['dsh-no-source', 'dsh-no-source@2.1.0'],
+      ],
+    )
+    const manualInstalls = built.display.manual.filter((item) => item.kind === 'install')
+    assert.deepEqual(
+      manualInstalls.map((item) => item.name),
+      ['local-source-plugin', 'local-dep-only'],
+    )
+    assert.ok(manualInstalls[0].detail.includes('link:/Users/me/local-source-plugin'))
+    assert.ok(manualInstalls[1].detail.includes('link:/Users/me/local-dep-only'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

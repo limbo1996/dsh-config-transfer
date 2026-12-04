@@ -63,7 +63,7 @@ function makeCtx(profileDir) {
                 optional: false,
                 removable: true,
                 source: 'dsh-disabled-installed@1.0.0',
-                installTarget: { spec: 'dsh-disabled-installed', version: '1.0.0' },
+                installTarget: null,
                 rows: [],
                 error: null,
               },
@@ -173,6 +173,10 @@ test('collectSnapshot exports config, insert rows, settings, bundles, and skills
     assert.equal(
       result.snapshot.profile.bundles.find((bundle) => bundle.name === '@deepseek-ai/dsh-web-app').builtIn,
       true,
+    )
+    assert.deepEqual(
+      result.snapshot.profile.bundles.find((bundle) => bundle.name === 'dsh-disabled-installed').installTarget,
+      { spec: 'dsh-disabled-installed@1.0.0', version: '1.0.0' },
     )
     assert.equal(result.snapshot.skills.skills.length, 1)
     assert.equal(result.snapshot.profile.dependencies['dsh-config-transfer'], undefined)
