@@ -142,6 +142,54 @@ test('sanitizeValue keeps shared subtrees instead of nulling the second one', ()
   assert.deepEqual(value.second, { provider: 'deepseek', maxTokens: 1024 })
 })
 
+test('sanitizeValue records redactions for every path referencing a shared object or array', () => {
+  const shared = {
+    provider: 'deepseek',
+    apiKey: 'sk-abcdefghijklmnopqrstuvwxyz',
+    env: { DB_KEY: 'db-secret', PATH: '/usr/bin' },
+    endpoint: 'https://user:pass@example.com/v1',
+  }
+  const sharedList = [{ refreshToken: 'tok-1', ok: true }]
+  const { value, redactions } = sanitizeValue({
+    first: shared,
+    second: shared,
+    listA: sharedList,
+    listB: sharedList,
+  })
+  assert.deepEqual(value.first, {
+    provider: 'deepseek',
+    env: { PATH: '/usr/bin' },
+    endpoint: 'https://example.com/v1',
+  })
+  assert.deepEqual(value.second, value.first)
+  const paths = redactions.map((entry) => entry.path.join('.'))
+  for (const expected of [
+    'first.apiKey',
+    'first.env.DB_KEY',
+    'first.endpoint',
+    'second.apiKey',
+    'second.env.DB_KEY',
+    'second.endpoint',
+    'listA.0.refreshToken',
+    'listB.0.refreshToken',
+  ]) {
+    assert.ok(paths.includes(expected), `expected redaction path ${expected}`)
+  }
+
+  const restored = restoreRedacted(value, redactions, {
+    first: { apiKey: 'target-key-1', env: { DB_KEY: 'target-db-1' }, endpoint: 'https://u1:p1@example.com/v1' },
+    second: { apiKey: 'target-key-2', env: { DB_KEY: 'target-db-2' }, endpoint: 'https://u2:p2@example.com/v1' },
+    listA: [{ refreshToken: 'rt-1' }],
+    listB: [{ refreshToken: 'rt-2' }],
+  })
+  assert.equal(restored.first.apiKey, 'target-key-1')
+  assert.equal(restored.second.apiKey, 'target-key-2')
+  assert.equal(restored.first.env.DB_KEY, 'target-db-1')
+  assert.equal(restored.second.env.DB_KEY, 'target-db-2')
+  assert.equal(restored.listA[0].refreshToken, 'rt-1')
+  assert.equal(restored.listB[0].refreshToken, 'rt-2')
+})
+
 test('restoreRedacted keeps a credential already present on the target', () => {
   const config = { providers: { deepseek: { model: 'deepseek-flash' } } }
   const redactions = [{ path: ['providers', 'deepseek', 'apiKey'] }]
