@@ -624,3 +624,34 @@ test('updating an existing group:true insert row preserves array config and nest
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('buildPlan ignores null and non-object entries in malformed snapshots', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const payload = makePayload()
+  payload.profile.bundles = [null, 42, 'bad', [], ...payload.profile.bundles]
+  payload.profile.plugins = [null, undefined, 'bad', [], ...payload.profile.plugins]
+  payload.profile.inserts = [null, 123, 'bad', [], ...payload.profile.inserts]
+  payload.profile.configs = [null, false, 'bad', [], ...payload.profile.configs]
+  payload.profile.settings = [null, true, 'bad', [], ...payload.profile.settings]
+  payload.profile.disabled = [null, 'bad', []]
+  payload.skills = { skills: [null, 'bad', [], ...payload.skills.skills] }
+  payload.workspaces = [null, 'bad', [], ...payload.workspaces]
+  try {
+    const built = await buildPlan(makeCtx(profileDir), {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.equal(built.display.summary.bundlesToInstall, 1)
+    assert.equal(built.display.summary.manual, 1)
+    assert.equal(built.display.summary.inserts, 1)
+    assert.equal(built.display.summary.configs, 1)
+    assert.equal(built.display.summary.settings, 1)
+    assert.equal(built.display.summary.rowsToChange, 1)
+    assert.equal(built.display.summary.skills, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
