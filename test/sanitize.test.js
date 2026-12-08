@@ -11,11 +11,70 @@ import {
 } from '../lib/sanitize.js'
 
 test('secret key detection avoids token counters', () => {
-  for (const key of ['apiKey', 'api_key', 'OPENAI_API_KEY', 'refreshToken', 'password', 'clientSecret', 'Authorization']) {
+  for (const key of [
+    'apiKey',
+    'api_key',
+    'OPENAI_API_KEY',
+    'refreshToken',
+    'password',
+    'clientSecret',
+    'Authorization',
+    'tokens',
+    'accessTokens',
+    'refreshTokens',
+    'apiTokens',
+    'API_TOKENS',
+  ]) {
     assert.equal(isSecretKey(key), true, key)
   }
-  for (const key of ['maxTokens', 'inputTokens', 'tokenLimit', 'tokenUsage', 'model', 'provider', 'reasoningEffort']) {
+  for (const key of [
+    'maxTokens',
+    'max_tokens',
+    'inputTokens',
+    'input_tokens',
+    'outputTokens',
+    'output_tokens',
+    'totalTokens',
+    'total_tokens',
+    'prompt_tokens',
+    'completion_tokens',
+    'context_tokens',
+    'cached_tokens',
+    'reasoning_tokens',
+    'token_count',
+    'tokenLimit',
+    'token_limit',
+    'tokens_used',
+    'tokenUsage',
+    'model',
+    'provider',
+    'reasoningEffort',
+  ]) {
     assert.equal(isSecretKey(key), false, key)
+  }
+})
+
+test('sanitizeValue redacts plural token credential fields while keeping token counters', () => {
+  const { value, redactions } = sanitizeValue({
+    tokens: ['opaque-token-1', 'opaque-token-2'],
+    accessTokens: { primary: 'opaque-access' },
+    refreshTokens: ['opaque-refresh'],
+    apiTokens: ['opaque-api'],
+    API_TOKENS: 'opaque-env-list',
+    max_tokens: 4096,
+    prompt_tokens: 120,
+    completion_tokens: 80,
+    tokens_used: 200,
+  })
+  assert.deepEqual(value, {
+    max_tokens: 4096,
+    prompt_tokens: 120,
+    completion_tokens: 80,
+    tokens_used: 200,
+  })
+  const paths = redactions.map((entry) => entry.path.join('.'))
+  for (const key of ['tokens', 'accessTokens', 'refreshTokens', 'apiTokens', 'API_TOKENS']) {
+    assert.ok(paths.includes(key), `expected ${key} to be redacted`)
   }
 })
 
