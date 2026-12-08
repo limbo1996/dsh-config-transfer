@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  getAtPath,
   isSecretKey,
   preserveSecretFields,
   sanitizeValue,
@@ -149,6 +150,48 @@ test('restoreRedacted keeps a credential already present on the target', () => {
   assert.deepEqual(restored, {
     providers: { deepseek: { model: 'deepseek-flash', apiKey: 'existing-key' } },
   })
+})
+
+test('getAtPath and restoreRedacted reject non-string/non-safe-integer segments and prototype access', () => {
+  const target = { safe: { value: 'ok' }, list: ['a', 'b'] }
+  assert.equal(getAtPath(target, [['__proto__'], 'polluted']), undefined)
+  assert.equal(getAtPath(target, [{ toString: () => 'safe' }, 'value']), undefined)
+  assert.equal(getAtPath(target, ['toString']), undefined)
+  assert.equal(getAtPath(target, ['list', -1]), undefined)
+  assert.equal(getAtPath(target, ['list', 1.5]), undefined)
+  assert.equal(getAtPath(target, ['list', NaN]), undefined)
+  assert.equal(getAtPath(target, ['list', 1]), 'b')
+
+  const config = { safe: {} }
+  const current = { polluted: true }
+  const restored = restoreRedacted(
+    config,
+    [
+      { path: [['__proto__'], 'polluted'] },
+      { path: ['constructor', 'prototype', 'polluted'] },
+      { path: ['toString'] },
+    ],
+    current,
+  )
+  assert.deepEqual(restored, { safe: {} })
+  assert.equal({}.polluted, undefined)
+})
+
+test('restoreRedacted supports root-level path: [] restoration', () => {
+  const secret = 'sk-abcdefghijklmnopqrstuvwxyz'
+  const { value, redactions } = sanitizeValue(secret)
+  assert.equal(value, '***REDACTED***')
+  assert.deepEqual(redactions, [{ path: [], reason: 'credential text' }])
+
+  const restored = restoreRedacted(value, redactions, secret)
+  assert.equal(restored, secret)
+
+  const currentObj = { secret: 'keep-me' }
+  const restoredObj = restoreRedacted({}, [{ path: [] }], currentObj)
+  assert.deepEqual(restoredObj, currentObj)
+  assert.notEqual(restoredObj, currentObj)
+
+  assert.equal(restoreRedacted(value, redactions, undefined), value)
 })
 
 test('preserveSecretFields keeps target credentials not named by the export', () => {
