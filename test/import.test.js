@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runImport, retryPending } from '../lib/import.js'
+import { buildPlan } from '../lib/plan.js'
 import { readPending } from '../lib/pending.js'
 
 function makeBuilt() {
@@ -176,6 +177,111 @@ test('runImport queues a config whose entry is not live and retry applies it lat
     const result = await retryPending(retryCtx, homes, { resetAttempts: true })
     assert.equal(result.total, 0)
     assert.equal(await readPending(homes), undefined)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('applyPendingSetting and buildPlan preserve real target settings secrets without leaking them', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  const calls = []
+  const describeOptions = []
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listBundles() {
+            return []
+          },
+          async listPlugins() {
+            return []
+          },
+        }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            return []
+          },
+        }
+      }
+      if (name === 'settings') {
+        return {
+          describe(options) {
+            describeOptions.push(options)
+            const redacted = options?.redactSecrets === true
+            return [
+              {
+                ns: 'provider',
+                user: {
+                  model: 'old-model',
+                  apiKey: redacted ? '***REDACTED***' : 'real-target-api-key',
+                  token: redacted ? '***REDACTED***' : 'real-target-token',
+                },
+                revision: 3,
+              },
+            ]
+          },
+          async update(ns, section, revision) {
+            calls.push({ type: 'settings', ns, section, revision })
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const payload = {
+    format: 'dsh-config-transfer',
+    version: 1,
+    exportedAt: '2026-10-20T10:00:00.000Z',
+    source: { profile: 'desktop', platform: process.platform },
+    profile: {
+      name: 'desktop',
+      bundleOrder: [],
+      dependencies: {},
+      bundles: [],
+      plugins: [],
+      inserts: [],
+      configs: [],
+      settings: [
+        {
+          ns: 'provider',
+          user: { model: 'new-model' },
+          redacted: [{ path: ['apiKey'], reason: 'credential field' }],
+        },
+      ],
+    },
+    skills: { skills: [] },
+    workspaces: [],
+  }
+  try {
+    const built = await buildPlan(ctx, homes, payload)
+    assert.equal(built.display.summary.settings, 1)
+    assert.equal(JSON.stringify(built.display).includes('real-target'), false)
+    assert.equal(JSON.stringify(built.actions.settings).includes('real-target'), false)
+
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.equal(report.settingsApplied.length, 1)
+    assert.equal(report.settingsFailed.length, 0)
+    assert.ok(describeOptions.every((opt) => opt?.redactSecrets === false))
+    assert.equal(calls.length, 1)
+    assert.deepEqual(calls[0], {
+      type: 'settings',
+      ns: 'provider',
+      section: {
+        model: 'new-model',
+        apiKey: 'real-target-api-key',
+        token: 'real-target-token',
+      },
+      revision: 3,
+    })
   } finally {
     await rm(root, { recursive: true, force: true })
   }
