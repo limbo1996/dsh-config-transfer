@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { MAX_EXPORT_SKILLS_BYTES, MAX_SKILL_FILES, MAX_SKILL_FILE_BYTES } from '../lib/constants.js'
@@ -309,6 +309,142 @@ test('collectSkills degrades ENOTDIR and EACCES errors into warnings across both
   } finally {
     await chmod(join(lockedRoot, 'skills', 'locked-bundle'), 0o755).catch(() => undefined)
     await chmod(lockedHome, 0o755).catch(() => undefined)
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('collectSkills and applySkills preserve executable file mode on POSIX and omit executable when false', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-skills-exec-'))
+  const source = join(root, 'source')
+  const dshHome = join(source, 'dsh')
+  const agentsHome = join(source, 'agents')
+  const target = join(root, 'target')
+  await mkdir(join(dshHome, 'skills', 'runner', 'bin'), { recursive: true })
+  await writeFile(join(dshHome, 'skills', 'runner', 'SKILL.md'), '# runner\n', { mode: 0o644 })
+  await writeFile(join(dshHome, 'skills', 'runner', 'bin', 'run.sh'), '#!/bin/sh\necho hi\n', { mode: 0o755 })
+  await mkdir(join(agentsHome, 'skills'), { recursive: true })
+  await writeFile(join(agentsHome, 'skills', 'exec-flat.md'), '# exec flat\n', { mode: 0o755 })
+  await writeFile(join(agentsHome, 'skills', 'plain-flat.md'), '# plain flat\n', { mode: 0o644 })
+
+  if (process.platform !== 'win32') {
+    await chmod(join(dshHome, 'skills', 'runner', 'SKILL.md'), 0o644)
+    await chmod(join(dshHome, 'skills', 'runner', 'bin', 'run.sh'), 0o755)
+    await chmod(join(agentsHome, 'skills', 'exec-flat.md'), 0o755)
+    await chmod(join(agentsHome, 'skills', 'plain-flat.md'), 0o644)
+  }
+
+  try {
+    const collected = await collectSkills({ dshHome, agentsHome })
+    const runner = collected.skills.find((skill) => skill.name === 'runner')
+    const skillDoc = runner.files.find((file) => file.path === 'SKILL.md')
+    const script = runner.files.find((file) => file.path === 'bin/run.sh')
+    const execFlat = collected.skills.find((skill) => skill.name === 'exec-flat')
+    const plainFlat = collected.skills.find((skill) => skill.name === 'plain-flat')
+
+    assert.equal(Object.hasOwn(skillDoc, 'executable'), false)
+    assert.equal(Object.hasOwn(plainFlat.files[0], 'executable'), false)
+    if (process.platform !== 'win32') {
+      assert.equal(script.executable, true)
+      assert.equal(execFlat.files[0].executable, true)
+    }
+
+    const targetDsh = join(target, 'dsh')
+    const targetAgents = join(target, 'agents')
+    const report = await applySkills({ dshHome: targetDsh, agentsHome: targetAgents }, collected.skills)
+    assert.equal(report.failed.length, 0)
+    assert.equal(report.written.length, 3)
+
+    if (process.platform !== 'win32') {
+      const docInfo = await stat(join(targetDsh, 'skills', 'runner', 'SKILL.md'))
+      const scriptInfo = await stat(join(targetDsh, 'skills', 'runner', 'bin', 'run.sh'))
+      const execFlatInfo = await stat(join(targetAgents, 'skills', 'exec-flat.md'))
+      const plainFlatInfo = await stat(join(targetAgents, 'skills', 'plain-flat.md'))
+      assert.equal(docInfo.mode & 0o111, 0)
+      assert.notEqual(scriptInfo.mode & 0o111, 0)
+      assert.notEqual(execFlatInfo.mode & 0o111, 0)
+      assert.equal(plainFlatInfo.mode & 0o111, 0)
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('applySkills retries rename on transient Windows lock errors and fails cleanly when exhausted or non-lock', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-skills-rename-retry-'))
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  const makeLockError = (code) => Object.assign(new Error(`simulated ${code}`), { code })
+
+  try {
+    const transientCodes = ['EACCES', 'EBUSY', 'EPERM']
+    let retryCalls = 0
+    const retryDelays = []
+    const successReport = await applySkills(
+      { dshHome, agentsHome },
+      [{ root: 'dsh', name: 'retried', kind: 'file', files: [{ path: 'retried.md', encoding: 'utf8', content: '# ok\n' }] }],
+      {
+        rename: async (src, dst) => {
+          const index = retryCalls
+          retryCalls += 1
+          if (index < transientCodes.length) throw makeLockError(transientCodes[index])
+          return rename(src, dst)
+        },
+        delay: async (ms) => {
+          retryDelays.push(ms)
+        },
+      },
+    )
+
+    assert.equal(retryCalls, 4)
+    assert.deepEqual(retryDelays, [25, 50, 75])
+    assert.deepEqual(successReport.written, [{ root: 'dsh', name: 'retried' }])
+    assert.equal(successReport.failed.length, 0)
+    assert.equal(await readFile(join(dshHome, 'skills', 'retried.md'), 'utf8'), '# ok\n')
+
+    let exhaustedCalls = 0
+    const exhaustedDelays = []
+    const exhaustedReport = await applySkills(
+      { dshHome, agentsHome },
+      [{ root: 'agents', name: 'always-locked', kind: 'bundle', files: [{ path: 'SKILL.md', encoding: 'utf8', content: '# lock\n' }] }],
+      {
+        rename: async () => {
+          exhaustedCalls += 1
+          throw makeLockError('EBUSY')
+        },
+        delay: async (ms) => {
+          exhaustedDelays.push(ms)
+        },
+      },
+    )
+
+    assert.equal(exhaustedCalls, 6)
+    assert.deepEqual(exhaustedDelays, [25, 50, 75, 100, 125])
+    assert.equal(exhaustedReport.written.length, 0)
+    assert.equal(exhaustedReport.failed.length, 1)
+    assert.equal(exhaustedReport.failed[0].name, 'always-locked')
+    assert.deepEqual(await readdir(join(agentsHome, 'skills')), [])
+
+    let nonLockCalls = 0
+    const nonLockDelays = []
+    const nonLockReport = await applySkills(
+      { dshHome, agentsHome },
+      [{ root: 'agents', name: 'non-lock', kind: 'file', files: [{ path: 'non-lock.md', encoding: 'utf8', content: '# fail\n' }] }],
+      {
+        rename: async () => {
+          nonLockCalls += 1
+          throw makeLockError('ENOENT')
+        },
+        delay: async (ms) => {
+          nonLockDelays.push(ms)
+        },
+      },
+    )
+
+    assert.equal(nonLockCalls, 1)
+    assert.deepEqual(nonLockDelays, [])
+    assert.equal(nonLockReport.failed.length, 1)
+    assert.equal(nonLockReport.failed[0].name, 'non-lock')
+  } finally {
     await rm(root, { recursive: true, force: true })
   }
 })
