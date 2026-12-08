@@ -567,3 +567,68 @@ test('pending.json never persists target-machine plaintext secrets on transient 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('indexConfiguration never matches by name when three same-named plugin instances exist', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  const edited = []
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            return [
+              { entry: { options: { id: 'dup-1', name: '@scope/dup-plugin' } }, override: { n: 1 }, inherited: {} },
+              { entry: { options: { id: 'dup-2', name: '@scope/dup-plugin' } }, override: { n: 2 }, inherited: {} },
+              { entry: { options: { id: 'dup-3', name: '@scope/dup-plugin' } }, override: { n: 3 }, inherited: {} },
+            ]
+          },
+          async edit(entry, change) {
+            edited.push({ id: entry.options.id, next: change({}, {}) })
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const built = {
+    actions: {
+      installs: [],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [],
+      configs: [
+        { id: null, name: '@scope/dup-plugin', config: { n: 99 }, redacted: [] },
+        { id: 'dup-2', name: '@scope/dup-plugin', config: { n: 20 }, redacted: [] },
+      ],
+      settings: [],
+      skills: [],
+      pending: { inserts: [], configs: [], settings: [], rows: [] },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+  try {
+    const report = await runImport(ctx, homes, built, () => undefined)
+    // Only the entry matched by explicit id ('dup-2') should be edited; the ambiguous name-only entry stays pending.
+    assert.deepEqual(edited, [{ id: 'dup-2', next: { n: 20 } }])
+    assert.equal(report.configsApplied.length, 1)
+    assert.equal(report.pending.configs, 1)
+
+    // Retrying pending must still refuse to overwrite dup-3.
+    const retried = await retryPending(ctx, homes, { resetAttempts: true })
+    assert.equal(retried.applied, 0)
+    assert.equal(retried.total, 1)
+    assert.equal(edited.length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
