@@ -283,3 +283,82 @@ test('collectSnapshot scrubs credentials from dependencies, bundle.source, and i
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('compactBundle validates installTarget.spec and filters null/non-object rows', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-snapshot-compact-'))
+  const profileDir = join(root, 'profile')
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'dsh-profile-test' }))
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listBundles() {
+            return [
+              {
+                name: 'empty-target-with-source',
+                version: '1.0.0',
+                availability: 'profile',
+                enabled: true,
+                installed: true,
+                source: 'empty-target-with-source@1.0.0',
+                installTarget: {},
+                rows: [null, undefined, 'bad', 42, [], { rowId: 'r1', moduleName: 'mod1' }],
+              },
+              {
+                name: 'null-spec-no-source',
+                version: '2.0.0',
+                availability: 'profile',
+                enabled: true,
+                installed: true,
+                source: null,
+                installTarget: { spec: null, version: '2.0.0' },
+                rows: [null],
+              },
+              {
+                name: 'blank-spec-no-source',
+                version: '3.0.0',
+                availability: 'profile',
+                enabled: true,
+                installed: true,
+                source: '',
+                installTarget: { spec: '' },
+                rows: [],
+              },
+            ]
+          },
+          async listPlugins() {
+            return []
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  try {
+    const { snapshot, warnings } = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.equal(warnings.some((w) => w.includes('Cannot read bundle list')), false)
+    assert.equal(snapshot.profile.bundles.length, 3)
+
+    const b1 = snapshot.profile.bundles.find((b) => b.name === 'empty-target-with-source')
+    assert.deepEqual(b1.installTarget, {
+      spec: 'empty-target-with-source@1.0.0',
+      version: '1.0.0',
+    })
+    assert.deepEqual(b1.rows, [{ rowId: 'r1', moduleName: 'mod1', entryId: null }])
+
+    const b2 = snapshot.profile.bundles.find((b) => b.name === 'null-spec-no-source')
+    assert.equal(b2.installTarget, null)
+    assert.deepEqual(b2.rows, [])
+
+    const b3 = snapshot.profile.bundles.find((b) => b.name === 'blank-spec-no-source')
+    assert.equal(b3.installTarget, null)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
