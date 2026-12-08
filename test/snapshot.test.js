@@ -362,3 +362,159 @@ test('compactBundle validates installTarget.spec and filters null/non-object row
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('collectSnapshot warns on corrupt or unreadable package.json but not ENOENT', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-snapshot-manifest-'))
+  const profileDir = join(root, 'profile')
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  await mkdir(profileDir, { recursive: true })
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      return undefined
+    },
+  }
+  try {
+    // Missing package.json (ENOENT) should not emit a manifest warning
+    const missingResult = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.equal(
+      missingResult.warnings.some((w) => w.includes('Cannot read profile manifest')),
+      false,
+    )
+
+    // Corrupt JSON should emit a manifest warning
+    await writeFile(join(profileDir, 'package.json'), '{not-valid-json')
+    const corruptResult = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.ok(corruptResult.warnings.some((w) => w.includes('Cannot read profile manifest')))
+
+    // Non-object JSON should also emit a manifest warning
+    await writeFile(join(profileDir, 'package.json'), '[]')
+    const arrayResult = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.ok(arrayResult.warnings.some((w) => w.includes('Cannot read profile manifest')))
+
+    // Non-ENOENT fs error (package.json is a directory -> EISDIR) should emit a warning
+    await rm(join(profileDir, 'package.json'))
+    await mkdir(join(profileDir, 'package.json'))
+    const eisdirResult = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.ok(eisdirResult.warnings.some((w) => w.includes('Cannot read profile manifest')))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('collectSnapshot counts redactions in disabled rows and insert auxiliary fields', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-snapshot-redactions-'))
+  const profileDir = join(root, 'profile')
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'dsh-profile-test' }))
+  await writeFile(
+    join(profileDir, 'cordis.patch.yml'),
+    [
+      '- insert:',
+      '    - id: custom-plugin',
+      '      name: custom-pkg',
+      '      config:',
+      '        apiKey: sk-11111111111111111111',
+      '      disabled:',
+      '        secret: hidden-disabled',
+      '      inject:',
+      '        token: tok-hidden-inject',
+      '      intercept:',
+      '        password: pw-hidden-intercept',
+      '      isolate:',
+      '        auth: auth-hidden-isolate',
+      '- id: other-plugin',
+      '  name: other-pkg',
+      '  disabled:',
+      '    apiKey: sk-22222222222222222222',
+      '    accessToken: tok-disabled-row',
+    ].join('\n'),
+  )
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      return undefined
+    },
+  }
+  try {
+    const { snapshot, stats } = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.equal(snapshot.profile.inserts.length, 1)
+    assert.equal(snapshot.profile.inserts[0].redacted.length, 1)
+    assert.equal(snapshot.profile.disabled.length, 1)
+    assert.equal(snapshot.profile.disabled[0].redacted.length, 2)
+    // 1 in insert.config + 4 in insert auxiliary fields + 2 in disabled row = 7
+    assert.equal(stats.redactions, 7)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('collectSnapshot excludes dsh-config-transfer from plugins and configs consistently', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-snapshot-self-'))
+  const profileDir = join(root, 'profile')
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'package.json'), JSON.stringify({ name: 'dsh-profile-test' }))
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listBundles() {
+            return [{ name: 'dsh-config-transfer', availability: 'profile', enabled: true, installed: true }]
+          },
+          async listPlugins() {
+            return [
+              { patchId: 'dsh-config-transfer', moduleName: 'other-mod', enabled: true, fiberPhase: 'active' },
+              { patchId: 'alias-id', moduleName: 'dsh-config-transfer', enabled: true, fiberPhase: 'active' },
+              { patchId: 'cost-meter', moduleName: 'dsh-cost-meter', enabled: true, fiberPhase: 'active' },
+            ]
+          },
+        }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            return [
+              { entry: { options: { id: 'dsh-config-transfer', name: 'some-name' } }, override: { x: 1 } },
+              { entry: { options: { id: 'custom-id', name: 'dsh-config-transfer' } }, override: { y: 2 } },
+              { entry: { options: { id: 'ui-theme', name: '@deepseek-ai/dsh-client-ui-theme' } }, override: { preference: 'dark' } },
+            ]
+          },
+        }
+      }
+      if (name === 'settings') {
+        return {
+          describe() {
+            return [
+              { ns: 'dsh-config-transfer', user: { foo: 'bar' } },
+              { ns: 'locale', user: { preference: 'en' } },
+            ]
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  try {
+    const { snapshot, stats } = await collectSnapshot(ctx, { dshHome, agentsHome })
+    assert.deepEqual(snapshot.profile.bundles, [])
+    assert.deepEqual(snapshot.profile.plugins.map((p) => p.patchId), ['cost-meter'])
+    assert.deepEqual(snapshot.profile.configs.map((c) => c.id), ['ui-theme'])
+    assert.deepEqual(snapshot.profile.settings.map((s) => s.ns), ['locale'])
+    assert.equal(stats.plugins, 1)
+    assert.equal(stats.configs, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
