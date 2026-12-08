@@ -964,3 +964,182 @@ test('runImport merges existing pending.json instead of overwriting or clearing 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('runImport excludes failed installs from report.installed', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async installBundle(spec) {
+            if (spec.startsWith('bad-pkg')) {
+              return {
+                application: 'failed',
+                error: { code: 'install-error', diagnostic: 'network timeout' },
+              }
+            }
+            return { application: 'applied', changed: true, version: '1.0.0' }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const built = {
+    actions: {
+      installs: [
+        { name: 'bad-pkg', spec: 'bad-pkg@1.0.0', version: '1.0.0', enabled: true },
+        { name: 'good-pkg', spec: 'good-pkg@1.0.0', version: '1.0.0', enabled: true },
+      ],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [],
+      configs: [],
+      settings: [],
+      skills: [],
+      pending: { inserts: [], configs: [], settings: [], rows: [] },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+  try {
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.deepEqual(
+      report.installed.map((item) => item.name),
+      ['good-pkg'],
+    )
+    assert.deepEqual(report.failedInstalls, [
+      { name: 'bad-pkg', error: 'install-error', diagnostic: 'network timeout' },
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('retryPending returns structured details and runImport merges initial retry results into report', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+
+  let configCalls = 0
+  let settingsCalls = 0
+  let rowCalls = 0
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async setPluginEnabled() {
+            rowCalls += 1
+            if (rowCalls === 1) throw new Error('plugin not-active')
+            return { application: 'restart-required', changed: true }
+          },
+        }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            configCalls += 1
+            if (configCalls === 1) return []
+            return [
+              { entry: { options: { id: 'retry-ok-cfg', name: '@scope/retry-ok' } }, override: {}, inherited: {} },
+              { entry: { options: { id: 'retry-bad-cfg', name: '@scope/retry-bad' } }, override: {}, inherited: {} },
+            ]
+          },
+          async edit(entry) {
+            if (entry.options.id === 'retry-bad-cfg') {
+              throw new Error('schema validation failed')
+            }
+          },
+        }
+      }
+      if (name === 'settings') {
+        return {
+          describe() {
+            settingsCalls += 1
+            if (settingsCalls === 1) return []
+            return [
+              { ns: 'retry-ns-ok', user: {}, revision: 1 },
+              { ns: 'retry-ns-bad', user: {}, revision: 1 },
+            ]
+          },
+          async update(ns) {
+            if (ns === 'retry-ns-bad') throw new Error('invalid setting value')
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const built = {
+    actions: {
+      installs: [],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [{ patchId: 'retry-row', moduleName: '@scope/retry-row', enabled: true }],
+      disableRows: [],
+      configs: [
+        { id: 'retry-ok-cfg', name: '@scope/retry-ok', config: { a: 1 }, redacted: [] },
+        { id: 'retry-bad-cfg', name: '@scope/retry-bad', config: { b: 2 }, redacted: [] },
+      ],
+      settings: [
+        { ns: 'retry-ns-ok', user: { x: 1 }, redacted: [] },
+        { ns: 'retry-ns-bad', user: { y: 2 }, redacted: [] },
+      ],
+      skills: [],
+      pending: { inserts: [], configs: [], settings: [], rows: [] },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+
+  try {
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.equal(report.pending.total, 0)
+    assert.equal(report.restartRequired, true)
+    assert.deepEqual(report.rowChanges, [
+      { patchId: 'retry-row', moduleName: '@scope/retry-row', enabled: true, outcome: 'restart-required' },
+    ])
+    assert.deepEqual(report.configsApplied, [
+      { id: 'retry-ok-cfg', name: '@scope/retry-ok', changed: true },
+    ])
+    assert.deepEqual(report.configsFailed, [
+      { id: 'retry-bad-cfg', name: '@scope/retry-bad', error: 'schema validation failed' },
+    ])
+    assert.deepEqual(report.settingsApplied, [{ ns: 'retry-ns-ok', changed: true }])
+    assert.deepEqual(report.settingsFailed, [{ ns: 'retry-ns-bad', error: 'invalid setting value' }])
+
+    // Direct retryPending call also returns structured details and restartRequired.
+    await writePending(homes, {
+      inserts: [],
+      configs: [{ id: 'retry-ok-cfg', name: '@scope/retry-ok', config: { a: 3 }, redacted: [] }],
+      settings: [],
+      rows: [],
+      attempts: 0,
+    })
+    const direct = await retryPending(ctx, homes)
+    assert.equal(direct.applied, 1)
+    assert.equal(direct.failed, 0)
+    assert.equal(direct.restartRequired, false)
+    assert.deepEqual(direct.details.configsApplied, [
+      { id: 'retry-ok-cfg', name: '@scope/retry-ok', changed: true },
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
