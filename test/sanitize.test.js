@@ -128,6 +128,75 @@ test('preserveSecretFields keeps nested credentials when the source omits a subt
   })
 })
 
+test('preserveSecretFields preserves env- and header-specific credentials when next omits them', () => {
+  const merged = preserveSecretFields(
+    { name: 'mcp' },
+    {
+      env: {
+        PATH: '/usr/bin',
+        DB_KEY: 'db-secret-value',
+        SERVICE_AUTH: 'auth-secret-value',
+      },
+      headers: {
+        accept: 'application/json',
+        'proxy-authorization': 'Basic c2VjcmV0',
+        'x-api-key': 'header-api-key',
+      },
+    },
+  )
+  assert.deepEqual(merged, {
+    name: 'mcp',
+    env: {
+      DB_KEY: 'db-secret-value',
+      SERVICE_AUTH: 'auth-secret-value',
+    },
+    headers: {
+      'proxy-authorization': 'Basic c2VjcmV0',
+      'x-api-key': 'header-api-key',
+    },
+  })
+})
+
+test('preserveSecretFields does not overwrite explicit null or array values', () => {
+  const merged = preserveSecretFields(
+    {
+      env: null,
+      headers: ['x-custom'],
+      nested: null,
+      list: [1, 2],
+    },
+    {
+      env: { DB_KEY: 'db-secret-value' },
+      headers: { 'proxy-authorization': 'Basic c2VjcmV0', Authorization: 'Bearer tok' },
+      nested: { apiKey: 'nested-secret' },
+      list: { apiKey: 'list-secret' },
+    },
+  )
+  assert.deepEqual(merged, {
+    env: null,
+    headers: ['x-custom'],
+    nested: null,
+    list: [1, 2],
+  })
+})
+
+test('preserveSecretFields does not mutate the caller input object', () => {
+  const next = {
+    providers: { deepseek: { model: 'deepseek-flash' } },
+    env: { PATH: '/usr/bin' },
+  }
+  const snapshot = structuredClone(next)
+  const merged = preserveSecretFields(next, {
+    providers: { deepseek: { apiKey: 'target-key' } },
+    env: { DB_KEY: 'db-secret-value' },
+    headers: { 'proxy-authorization': 'Basic c2VjcmV0' },
+  })
+  assert.deepEqual(next, snapshot)
+  assert.equal(merged.providers.deepseek.apiKey, 'target-key')
+  assert.equal(merged.env.DB_KEY, 'db-secret-value')
+  assert.equal(merged.headers['proxy-authorization'], 'Basic c2VjcmV0')
+})
+
 test('stripDangerousKeys removes prototype-polluting keys', () => {
   const parsed = JSON.parse('{"__proto__":{"polluted":true},"safe":{"constructor":{"x":1},"ok":2}}')
   const cleaned = stripDangerousKeys(parsed)
