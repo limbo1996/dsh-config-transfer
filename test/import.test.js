@@ -829,3 +829,138 @@ test('runImport and retryPending queue items when configEditor.configuration or 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('runImport merges existing pending.json instead of overwriting or clearing it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  const appliedConfigs = []
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            return [
+              { entry: { options: { id: 'live-cfg', name: '@scope/live-cfg' } }, override: { v: 1 }, inherited: {} },
+            ]
+          },
+          async edit(entry, change) {
+            appliedConfigs.push({ id: entry.options.id, next: change({}, {}) })
+          },
+        }
+      }
+      if (name === 'settings') {
+        return {
+          describe() {
+            return [{ ns: 'locale', user: { preference: 'en' }, revision: 1 }]
+          },
+          async update() {},
+        }
+      }
+      return undefined
+    },
+  }
+
+  try {
+    // Seed an existing pending.json from a previous import waiting for restart.
+    await writePending(homes, {
+      inserts: [],
+      configs: [
+        { id: 'old-pending-cfg', name: '@scope/old-pending', config: { keep: true }, redacted: [] },
+        { id: 'live-cfg', name: '@scope/live-cfg', config: { v: 0 }, redacted: [] },
+      ],
+      settings: [{ ns: 'old-pending-ns', user: { x: 1 }, redacted: [] }],
+      rows: [{ patchId: null, moduleName: '@scope/old-pending-row', enabled: false }],
+      attempts: 1,
+    })
+
+    // Case 1: New import has NO pending items of its own, and updates live-cfg to { v: 2 }.
+    // Pre-existing waiting items must NOT be cleared, and stale live-cfg must NOT revert { v: 2 }.
+    const emptyPendingBuilt = {
+      actions: {
+        installs: [],
+        enableBundles: [],
+        disableBundles: [],
+        inserts: [],
+        enableRows: [],
+        disableRows: [],
+        configs: [{ id: 'live-cfg', name: '@scope/live-cfg', config: { v: 2 }, redacted: [] }],
+        settings: [],
+        skills: [],
+        pending: { inserts: [], configs: [], settings: [], rows: [] },
+      },
+      display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+      input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+    }
+
+    const report1 = await runImport(ctx, homes, emptyPendingBuilt, () => undefined)
+    assert.deepEqual(appliedConfigs, [{ id: 'live-cfg', next: { v: 2 } }])
+    assert.equal(report1.pending.configs, 1)
+    assert.equal(report1.pending.settings, 1)
+    assert.equal(report1.pending.rows, 1)
+    assert.equal(report1.restartRequired, true)
+    const after1 = await readPending(homes)
+    assert.deepEqual(
+      after1.configs.map((c) => c.id),
+      ['old-pending-cfg'],
+    )
+    assert.deepEqual(
+      after1.settings.map((s) => s.ns),
+      ['old-pending-ns'],
+    )
+    assert.deepEqual(
+      after1.rows.map((r) => r.moduleName),
+      ['@scope/old-pending-row'],
+    )
+
+    // Case 2: Second import adds a new pending config and updates old-pending-cfg.
+    // Both old and new pending items must be preserved, with newer value winning on duplicate key.
+    const mergingBuilt = {
+      actions: {
+        installs: [],
+        enableBundles: [],
+        disableBundles: [],
+        inserts: [],
+        enableRows: [],
+        disableRows: [],
+        configs: [],
+        settings: [],
+        skills: [],
+        pending: {
+          inserts: [],
+          configs: [
+            { id: 'old-pending-cfg', name: '@scope/old-pending', config: { keep: 'updated' }, redacted: [] },
+            { id: 'new-pending-cfg', name: '@scope/new-pending', config: { fresh: true }, redacted: [] },
+          ],
+          settings: [],
+          rows: [],
+        },
+      },
+      display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+      input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+    }
+
+    const report2 = await runImport(ctx, homes, mergingBuilt, () => undefined)
+    assert.equal(report2.pending.configs, 2)
+    assert.equal(report2.pending.settings, 1)
+    assert.equal(report2.pending.rows, 1)
+    const after2 = await readPending(homes)
+    assert.deepEqual(
+      after2.configs.find((c) => c.id === 'old-pending-cfg').config,
+      { keep: 'updated' },
+    )
+    assert.deepEqual(
+      after2.configs.find((c) => c.id === 'new-pending-cfg').config,
+      { fresh: true },
+    )
+    assert.equal(after2.settings.length, 1)
+    assert.equal(after2.rows.length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
