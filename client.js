@@ -274,8 +274,17 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function firstText(...values) {
+      for (const value of values) {
+        if (value !== undefined && value !== null && String(value) !== '') return String(value)
+      }
+      return undefined
+    }
+
     function DetailList(props) {
-      const items = Array.isArray(props.items) ? props.items : []
+      const items = Array.isArray(props.items)
+        ? props.items.filter((item) => item !== undefined && item !== null)
+        : []
       if (items.length === 0) return null
       return h(
         'details',
@@ -284,28 +293,29 @@ window.__ModuleLoader__.load({
         h(
           'ul',
           { className: 'dsh-config-transfer-list' },
-          items.map((item, index) =>
-            h(
+          items.map((item, index) => {
+            if (typeof item !== 'object') {
+              return h('li', { key: `${props.title}-${index}` }, String(item))
+            }
+            const primary = firstText(item.name, item.id)
+            const label = primary ?? firstText(item.spec)
+            const detail = firstText(item.detail, item.reason)
+            const spec = primary !== undefined ? firstText(item.spec) : undefined
+            return h(
               'li',
               { key: `${props.title}-${index}` },
-              typeof item === 'string'
-                ? item
+              label === undefined && detail === undefined && spec === undefined
+                ? JSON.stringify(item)
                 : h(
                     React.Fragment,
                     null,
-                    item.name !== undefined && item.name !== null
-                      ? h('strong', null, String(item.name))
-                      : null,
-                    item.name !== undefined && item.name !== null && item.detail !== undefined
-                      ? ' — '
-                      : null,
-                    item.detail !== undefined ? String(item.detail) : null,
-                    item.spec !== undefined
-                      ? h('code', null, ` ${String(item.spec)}`)
-                      : null,
+                    label !== undefined ? h('strong', null, label) : null,
+                    label !== undefined && detail !== undefined ? ' — ' : null,
+                    detail !== undefined ? detail : null,
+                    spec !== undefined ? h('code', null, ` ${spec}`) : null,
                   ),
-            ),
-          ),
+            )
+          }),
         ),
       )
     }
