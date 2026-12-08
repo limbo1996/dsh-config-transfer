@@ -403,3 +403,63 @@ test('preserveSecretFields tolerates cycles, deep nesting, and uncloneable runti
   assert.doesNotThrow(() => preserveSecretFields(deepNext, deepCurrent))
   assert.doesNotThrow(() => preserveSecretFields({}, deepCurrent))
 })
+
+test('scrubUrl and scrubText remove embedded URL credentials in commands and free text', () => {
+  const cmd = 'curl -fsSL "https://alice:s3cr3t@example.com/install.sh?token=tok123&v=1" | sh'
+  assert.equal(scrubUrl(cmd), 'curl -fsSL "https://example.com/install.sh?v=1" | sh')
+  assert.equal(scrubText(cmd), 'curl -fsSL "https://example.com/install.sh?v=1" | sh')
+
+  const prose =
+    'Run `git clone https://bob:ghp_1234567890abcdef1234567890@github.com/org/repo.git` or visit https://example.com/@alice.'
+  assert.equal(
+    scrubText(prose),
+    'Run `git clone https://github.com/org/repo.git` or visit https://example.com/@alice.',
+  )
+
+  const envCmd = 'DATABASE_URL=postgres://admin:p@ss@db.internal:5432/app psql postgres://user:pw@${DB_HOST}:5432/app'
+  assert.equal(
+    scrubText(envCmd),
+    'DATABASE_URL=postgres://db.internal:5432/app psql postgres://${DB_HOST}:5432/app',
+  )
+
+  const ipv6 = 'connect https://user:pass@[::1]:8443/api?api_key=xyz&ok=1'
+  assert.equal(scrubText(ipv6), 'connect https://[::1]:8443/api?ok=1')
+
+  const { value, redactions } = sanitizeValue({
+    command: 'git clone https://alice:secret@github.com/org/private.git',
+    contact: 'reach out to user@example.com for access',
+  })
+  assert.deepEqual(value, {
+    command: 'git clone https://github.com/org/private.git',
+    contact: 'reach out to user@example.com for access',
+  })
+  assert.deepEqual(redactions, [{ path: ['command'], reason: 'url credential' }])
+})
+
+test('scrubText and sanitizeValue redact PEM private key blocks without touching public certs', () => {
+  const pemRsa = [
+    'prefix',
+    '-----BEGIN RSA PRIVATE KEY-----',
+    'MIIEowIBAAKCAQEAtoken1234567890',
+    'line2',
+    '-----END RSA PRIVATE KEY-----',
+    'suffix',
+  ].join('\n')
+  const scrubbed = scrubText(pemRsa)
+  assert.equal(scrubbed, 'prefix\n***REDACTED***\nsuffix')
+
+  const pemOpenssh = [
+    '-----BEGIN OPENSSH PRIVATE KEY-----',
+    'b3BlbnNzaC1rZXktdjEAAAAABG5vbmU=',
+    '-----END OPENSSH PRIVATE KEY-----',
+  ].join('\n')
+  const { value, redactions } = sanitizeValue({
+    sshKey: pemOpenssh,
+    cert: '-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----',
+    pub: '-----BEGIN PUBLIC KEY-----\nMIIB...\n-----END PUBLIC KEY-----',
+  })
+  assert.equal(value.sshKey, '***REDACTED***')
+  assert.equal(value.cert.includes('BEGIN CERTIFICATE'), true)
+  assert.equal(value.pub.includes('BEGIN PUBLIC KEY'), true)
+  assert.deepEqual(redactions, [{ path: ['sshKey'], reason: 'credential text' }])
+})
