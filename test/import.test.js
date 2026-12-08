@@ -286,3 +286,86 @@ test('applyPendingSetting and buildPlan preserve real target settings secrets wi
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('pending rows with patchId:null or not-found failure stay pending before restart and apply after restart', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  let live = false
+  const toggled = []
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listPlugins() {
+            if (!live) return []
+            return [
+              { patchId: 'resolved-row-id', moduleName: '@scope/module-only-plugin', enabled: true },
+              { patchId: 'known-row-id', moduleName: '@scope/known-plugin', enabled: true },
+            ]
+          },
+          async setPluginEnabled(patchId, enabled) {
+            if (!live) {
+              return { application: 'failed', error: { code: 'not-found', diagnostic: null } }
+            }
+            toggled.push({ patchId, enabled })
+            return { application: 'applied', changed: true }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const built = {
+    actions: {
+      installs: [],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [],
+      configs: [],
+      settings: [],
+      skills: [],
+      pending: {
+        inserts: [],
+        configs: [],
+        settings: [],
+        rows: [
+          { patchId: null, moduleName: '@scope/module-only-plugin', enabled: false },
+          { patchId: 'known-row-id', moduleName: '@scope/known-plugin', enabled: false },
+        ],
+      },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+  try {
+    // Before restart: pre-restart retryPending in runImport must keep both rows pending.
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.equal(report.pending.rows, 2)
+    assert.equal(report.restartRequired, true)
+    assert.equal(toggled.length, 0)
+    const pendingBeforeRestart = await readPending(homes)
+    assert.equal(pendingBeforeRestart.rows.length, 2)
+
+    // After restart: plugins are live; retryPending resolves patchId by moduleName and applies both.
+    live = true
+    const retried = await retryPending(ctx, homes, { resetAttempts: true })
+    assert.equal(retried.applied, 2)
+    assert.equal(retried.failed, 0)
+    assert.equal(retried.total, 0)
+    assert.equal(await readPending(homes), undefined)
+    assert.deepEqual(toggled, [
+      { patchId: 'resolved-row-id', enabled: false },
+      { patchId: 'known-row-id', enabled: false },
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
