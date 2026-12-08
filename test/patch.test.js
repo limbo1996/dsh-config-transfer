@@ -95,3 +95,85 @@ test('missing patch file is treated as an empty list', async () => {
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('updating an existing insert row converts !!js markers in all fields and syncs group/omitted keys', async () => {
+  const { dir, path } = await withTempFile(
+    [
+      '- insert:',
+      '    - id: expr-plugin',
+      '      name: "@scope/expr"',
+      '      disabled: false',
+      '      inject:',
+      '        - http',
+      '      intercept:',
+      '        oldKey: true',
+      '      isolate:',
+      '        oldIso: true',
+      '      config:',
+      '        mode: old',
+      '',
+    ].join('\n'),
+  )
+  try {
+    const document = await loadPatchDocument(path)
+    const first = await applyInsertRows(document, [
+      {
+        id: 'expr-plugin',
+        name: '@scope/expr',
+        disabled: { __jsExpr: 'ctx.isDisabled' },
+        inject: { __jsExpr: 'ctx.injectExpr' },
+        intercept: { cond: { __jsExpr: 'ctx.interceptExpr' } },
+        isolate: { __jsExpr: 'ctx.isolateExpr' },
+        group: true,
+        config: { expr: { __jsExpr: 'ctx.configExpr' } },
+      },
+    ])
+    assert.equal(first.conflicts.length, 0)
+    assert.equal(first.changed, 1)
+    await commitPatchDocument(mockCtx, path, document)
+
+    const text1 = await readFile(path, 'utf8')
+    assert.equal(text1.includes('__jsExpr'), false)
+    assert.ok(text1.includes('!!js ctx.isDisabled'))
+    assert.ok(text1.includes('!!js ctx.injectExpr'))
+    assert.ok(text1.includes('!!js ctx.interceptExpr'))
+    assert.ok(text1.includes('!!js ctx.isolateExpr'))
+    assert.ok(text1.includes('!!js ctx.configExpr'))
+
+    const reloaded1 = await patchInsertRows(await loadPatchDocument(path))
+    assert.deepEqual(reloaded1, [
+      {
+        id: 'expr-plugin',
+        name: '@scope/expr',
+        disabled: { __jsExpr: 'ctx.isDisabled' },
+        inject: { __jsExpr: 'ctx.injectExpr' },
+        intercept: { cond: { __jsExpr: 'ctx.interceptExpr' } },
+        isolate: { __jsExpr: 'ctx.isolateExpr' },
+        group: true,
+        config: { expr: { __jsExpr: 'ctx.configExpr' } },
+      },
+    ])
+
+    // Now update the same row omitting disabled, inject, intercept, isolate, group, and config.
+    const doc2 = await loadPatchDocument(path)
+    const second = await applyInsertRows(doc2, [
+      {
+        id: 'expr-plugin',
+        name: '@scope/expr',
+      },
+    ])
+    assert.equal(second.conflicts.length, 0)
+    assert.equal(second.changed, 1)
+    await commitPatchDocument(mockCtx, path, doc2)
+
+    const reloaded2 = await patchInsertRows(await loadPatchDocument(path))
+    assert.deepEqual(reloaded2, [
+      {
+        id: 'expr-plugin',
+        name: '@scope/expr',
+      },
+    ])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
