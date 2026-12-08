@@ -71,3 +71,41 @@ test('unsafe skill names and paths are refused', async () => {
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('collectSkills strips .md case-insensitively and skips unsupported names with warnings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-skills-names-'))
+  const source = join(root, 'source')
+  const dshHome = join(source, 'dsh')
+  const agentsHome = join(source, 'agents')
+  const target = join(root, 'target')
+  await mkdir(join(dshHome, 'skills', 'bad name'), { recursive: true })
+  await writeFile(join(dshHome, 'skills', 'bad name', 'SKILL.md'), '# space bundle\n')
+  await mkdir(join(dshHome, 'skills', '中文技能'), { recursive: true })
+  await writeFile(join(dshHome, 'skills', '中文技能', 'SKILL.md'), '# unicode bundle\n')
+  await mkdir(join(agentsHome, 'skills'), { recursive: true })
+  await writeFile(join(agentsHome, 'skills', 'Upper.MD'), '# upper\n')
+  await writeFile(join(agentsHome, 'skills', 'Mixed.Md'), '# mixed\n')
+  await writeFile(join(agentsHome, 'skills', 'has space.md'), '# invalid flat\n')
+  await writeFile(join(agentsHome, 'skills', '中文.md'), '# invalid unicode flat\n')
+  try {
+    const collected = await collectSkills({ dshHome, agentsHome })
+    assert.deepEqual(
+      collected.skills.map((skill) => skill.name).sort(),
+      ['Mixed', 'Upper'],
+    )
+    assert.equal(
+      collected.warnings.filter((w) => w.includes('unsupported name')).length,
+      4,
+    )
+
+    const targetDsh = join(target, 'dsh')
+    const targetAgents = join(target, 'agents')
+    const report = await applySkills({ dshHome: targetDsh, agentsHome: targetAgents }, collected.skills)
+    assert.equal(report.failed.length, 0)
+    assert.equal(report.written.length, 2)
+    assert.equal(await readFile(join(targetAgents, 'skills', 'Upper.md'), 'utf8'), '# upper\n')
+    assert.equal(await readFile(join(targetAgents, 'skills', 'Mixed.md'), 'utf8'), '# mixed\n')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
