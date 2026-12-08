@@ -684,3 +684,148 @@ test('retryPending preserves inserts when profileContext is unavailable and does
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('runImport and retryPending queue items when configEditor.configuration or settings.describe throws', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+
+  let throwConfig = true
+  let throwSettings = true
+  let configCalls = 0
+  const appliedConfigs = []
+  const appliedSettings = []
+
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            configCalls += 1
+            if (throwConfig) throw new Error('hmr reload in progress')
+            return [
+              { entry: { options: { id: 'cfg-1', name: '@scope/cfg-1' } }, override: {}, inherited: {} },
+              { entry: { options: { id: 'cfg-2', name: '@scope/cfg-2' } }, override: {}, inherited: {} },
+            ]
+          },
+          async edit(entry, change) {
+            appliedConfigs.push({ id: entry.options.id, next: change({}, {}) })
+          },
+        }
+      }
+      if (name === 'settings') {
+        return {
+          describe() {
+            if (throwSettings) throw new Error('settings service reloading')
+            return [{ ns: 'locale', user: { preference: 'en' }, revision: 1 }]
+          },
+          async update(ns, section, revision) {
+            appliedSettings.push({ ns, section, revision })
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const built = {
+    actions: {
+      installs: [],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [],
+      configs: [
+        { id: 'cfg-1', name: '@scope/cfg-1', config: { a: 1 }, redacted: [] },
+        { id: 'cfg-2', name: '@scope/cfg-2', config: { b: 2 }, redacted: [] },
+      ],
+      settings: [{ ns: 'locale', user: { preference: 'zh' }, redacted: [] }],
+      skills: [],
+      pending: { inserts: [], configs: [], settings: [], rows: [] },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+
+  try {
+    // Both configuration() and describe() throw: runImport must not crash and must persist pending.json.
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.equal(report.pending.configs, 2)
+    assert.equal(report.pending.settings, 1)
+    assert.equal(report.restartRequired, true)
+    assert.ok(report.warnings.some((w) => w.includes('Cannot read current configuration')))
+    const saved = await readPending(homes)
+    assert.equal(saved.configs.length, 2)
+    assert.equal(saved.settings.length, 1)
+
+    // retryPending while configEditor.configuration() still throws, but settings recovers:
+    // settings must still be applied and configs must remain queued.
+    throwSettings = false
+    const partialRetry = await retryPending(ctx, homes, { resetAttempts: true })
+    assert.equal(partialRetry.applied, 1)
+    assert.equal(partialRetry.failed, 0)
+    assert.equal(partialRetry.total, 2)
+    assert.equal(appliedSettings.length, 1)
+
+    // Once configEditor recovers, retryPending drains remaining configs.
+    throwConfig = false
+    const finalRetry = await retryPending(ctx, homes, { resetAttempts: true })
+    assert.equal(finalRetry.applied, 2)
+    assert.equal(finalRetry.failed, 0)
+    assert.equal(finalRetry.total, 0)
+    assert.equal(await readPending(homes), undefined)
+    assert.equal(appliedConfigs.length, 2)
+    assert.ok(configCalls > 0)
+
+    // Also verify runImport recovers when re-indexing throws after a transient configEditor.edit error.
+    let editAttempts = 0
+    let readCount = 0
+    const reloadCtx = {
+      get(name) {
+        if (name === 'profileContext') {
+          return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+        }
+        if (name === 'configEditor') {
+          return {
+            configuration() {
+              readCount += 1
+              if (readCount === 1) {
+                return [
+                  { entry: { options: { id: 'cfg-1', name: '@scope/cfg-1' } }, override: {}, inherited: {} },
+                  { entry: { options: { id: 'cfg-2', name: '@scope/cfg-2' } }, override: {}, inherited: {} },
+                ]
+              }
+              throw new Error('disposed during reload')
+            },
+            async edit() {
+              editAttempts += 1
+              throw new Error('changed during reload')
+            },
+          }
+        }
+        if (name === 'settings') {
+          return {
+            describe() {
+              return [{ ns: 'locale', user: { preference: 'en' }, revision: 1 }]
+            },
+            async update() {},
+          }
+        }
+        return undefined
+      },
+    }
+    const reloadReport = await runImport(reloadCtx, homes, built, () => undefined)
+    assert.equal(editAttempts, 1)
+    assert.equal(reloadReport.pending.configs, 2)
+    assert.equal(reloadReport.settingsApplied.length, 1)
+    assert.ok(reloadReport.warnings.some((w) => w.includes('Cannot refresh configuration during reload')))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
