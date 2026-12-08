@@ -1,9 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, mkdir, chmod } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { buildPlan } from '../lib/plan.js'
+import { buildPlan, validateSnapshot } from '../lib/plan.js'
+import { MAX_SKILLS } from '../lib/constants.js'
 
 function makePayload() {
   return {
@@ -730,6 +731,117 @@ test('buildPlan applies preserveSecretFields when diffing configs and existing i
     assert.equal(changed.display.summary.configs, 1)
     assert.equal(changed.actions.configs[0].id, 'cfg-secret')
   } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('validateSnapshot and buildPlan enforce MAX_SKILLS and emit truncation warnings', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const payload = makePayload()
+  payload.profile.bundles = []
+  payload.profile.plugins = []
+  payload.profile.configs = []
+  payload.profile.settings = []
+  payload.workspaces = []
+  payload.profile.inserts = Array.from({ length: 205 }, (_, index) => ({
+    id: `ins-${index}`,
+    name: '@scope/plugin',
+    config: {},
+    portable: true,
+  }))
+  payload.skills = {
+    skills: Array.from({ length: MAX_SKILLS + 5 }, (_, index) => ({
+      root: 'dsh',
+      name: `skill-${index}`,
+      kind: 'file',
+      files: [{ path: `skill-${index}.md`, encoding: 'utf8', content: '# hi' }],
+      bytes: 4,
+    })),
+  }
+  try {
+    const validated = validateSnapshot(payload)
+    assert.equal(validated.skills.length, MAX_SKILLS)
+    assert.equal(validated.profile.inserts.length, 200)
+    assert.ok(validated.warnings.some((warning) => warning.includes('skills') && warning.includes(String(MAX_SKILLS))))
+    assert.ok(validated.warnings.some((warning) => warning.includes('inserts') && warning.includes('200')))
+
+    const built = await buildPlan(makeCtx(profileDir), {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.equal(built.actions.skills.length, MAX_SKILLS)
+    assert.ok(built.display.warnings.some((warning) => warning.includes('skills') && warning.includes(String(MAX_SKILLS))))
+    assert.ok(built.display.warnings.some((warning) => warning.includes('inserts') && warning.includes('200')))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('buildPlan degrades ENOTDIR and EACCES in pathExists to warnings and skips those skills', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  await mkdir(profileDir, { recursive: true })
+  await mkdir(dshHome, { recursive: true })
+  await mkdir(agentsHome, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  // Create a regular file where a skills directory is expected -> stat(join(dshHome, 'skills', ...)) throws ENOTDIR.
+  await writeFile(join(dshHome, 'skills'), 'not a directory')
+
+  const agentsSkillsDir = join(agentsHome, 'skills')
+  await mkdir(agentsSkillsDir, { recursive: true })
+  const checkEacces = typeof process.getuid === 'function' && process.getuid() !== 0
+  if (checkEacces) {
+    await chmod(agentsSkillsDir, 0o000)
+  }
+
+  const payload = makePayload()
+  payload.profile.bundles = []
+  payload.profile.plugins = []
+  payload.profile.inserts = []
+  payload.profile.configs = []
+  payload.profile.settings = []
+  payload.workspaces = []
+  payload.skills = {
+    skills: [
+      {
+        root: 'dsh',
+        name: 'enotdir-skill',
+        kind: 'file',
+        files: [{ path: 'enotdir-skill.md', encoding: 'utf8', content: '# hi' }],
+        bytes: 4,
+      },
+      ...(checkEacces
+        ? [
+            {
+              root: 'agents',
+              name: 'eacces-skill',
+              kind: 'file',
+              files: [{ path: 'eacces-skill.md', encoding: 'utf8', content: '# hi' }],
+              bytes: 4,
+            },
+          ]
+        : []),
+    ],
+  }
+
+  try {
+    const built = await buildPlan(makeCtx(profileDir), { dshHome, agentsHome }, payload)
+    assert.equal(built.actions.skills.length, 0)
+    assert.ok(built.display.warnings.some((warning) => warning.includes('dsh:enotdir-skill')))
+    assert.ok(built.display.skipped.some((item) => item.id === 'dsh:enotdir-skill'))
+    if (checkEacces) {
+      assert.ok(built.display.warnings.some((warning) => warning.includes('agents:eacces-skill')))
+      assert.ok(built.display.skipped.some((item) => item.id === 'agents:eacces-skill'))
+    }
+  } finally {
+    if (checkEacces) {
+      await chmod(agentsSkillsDir, 0o755).catch(() => undefined)
+    }
     await rm(root, { recursive: true, force: true })
   }
 })
