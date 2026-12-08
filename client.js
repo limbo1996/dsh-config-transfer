@@ -67,6 +67,7 @@ window.__ModuleLoader__.load({
       reportSettingsFailures: 'Settings failures',
       reportSkills: 'Skills written',
       reportSkillsSkipped: 'Skills skipped',
+      reportSkillsFailed: 'Skill failures',
       reportPending: 'Waiting for restart',
       reportRestart: 'Restart required',
       restartHint:
@@ -146,6 +147,7 @@ window.__ModuleLoader__.load({
       reportSettingsFailures: '设置失败',
       reportSkills: '已写入技能',
       reportSkillsSkipped: '已跳过的技能',
+      reportSkillsFailed: '技能失败',
       reportPending: '等待重启',
       reportRestart: '需要重启',
       restartHint:
@@ -479,19 +481,39 @@ window.__ModuleLoader__.load({
       const counts = report.pending || {}
       const pendingTotal = Number(counts.total) || 0
       const hasIssues =
-        (report.failedInstalls || []).length > 0 || (report.conflicts || []).length > 0
-      let banner
-      if (report.restartRequired) {
-        banner = h(
-          'div',
-          { className: 'dsh-config-transfer-banner dsh-config-transfer-banner-warn' },
-          h('strong', null, t('reportRestart')),
-          h('div', null, t('restartHint')),
+        (report.failedInstalls || []).length > 0 ||
+        (report.conflicts || []).length > 0 ||
+        (report.configsFailed || []).length > 0 ||
+        (report.settingsFailed || []).length > 0 ||
+        (report.skills?.failed || []).length > 0
+      const banners = []
+      if (hasIssues) {
+        banners.push(
+          h(
+            'div',
+            { key: 'issues', className: 'dsh-config-transfer-banner dsh-config-transfer-banner-error' },
+            t('importIssues'),
+          ),
         )
-      } else if (hasIssues) {
-        banner = h('div', { className: 'dsh-config-transfer-banner dsh-config-transfer-banner-error' }, t('importIssues'))
-      } else {
-        banner = h('div', { className: 'dsh-config-transfer-banner dsh-config-transfer-banner-success' }, t('importDone'))
+      }
+      if (report.restartRequired) {
+        banners.push(
+          h(
+            'div',
+            { key: 'restart', className: 'dsh-config-transfer-banner dsh-config-transfer-banner-warn' },
+            h('strong', null, t('reportRestart')),
+            h('div', null, t('restartHint')),
+          ),
+        )
+      }
+      if (banners.length === 0) {
+        banners.push(
+          h(
+            'div',
+            { key: 'done', className: 'dsh-config-transfer-banner dsh-config-transfer-banner-success' },
+            t('importDone'),
+          ),
+        )
       }
       return h(
         'div',
@@ -511,7 +533,7 @@ window.__ModuleLoader__.load({
             { label: t('reportPending'), value: pendingTotal },
           ],
         }),
-        banner,
+        banners,
         h(DetailList, {
           title: t('reportInstalled'),
           items: (report.installed || []).map((item) => ({
@@ -559,6 +581,14 @@ window.__ModuleLoader__.load({
         h(DetailList, {
           title: t('reportSkillsSkipped'),
           items: (report.skills?.skipped || []).map((item) => ({ name: item.name, detail: item.reason })),
+        }),
+        h(DetailList, {
+          title: t('reportSkillsFailed'),
+          items: (report.skills?.failed || []).map((item) => ({
+            name: item?.name,
+            detail: item?.reason || item?.error,
+          })),
+          open: (report.skills?.failed || []).length > 0,
         }),
         h(DetailList, {
           title: t('reportManual'),

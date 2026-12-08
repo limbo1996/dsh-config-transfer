@@ -409,3 +409,79 @@ test('startPolling stops and shows pending card when host resets to idle with pe
 
   harness.unmount()
 })
+
+async function renderReport(report) {
+  const harness = createClientHarness({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, state: { phase: 'done', report } }),
+    }),
+  })
+  harness.render()
+  await harness.flushMicrotasks()
+  const tree = harness.render()
+  harness.unmount()
+  return tree
+}
+
+test('ReportView treats configsFailed, settingsFailed, and skills.failed as issues and renders skills.failed', async () => {
+  const cases = [
+    {
+      label: 'configsFailed',
+      report: { configsFailed: [{ name: 'plugin-a', error: 'schema mismatch' }], pending: { total: 0 } },
+    },
+    {
+      label: 'settingsFailed',
+      report: { settingsFailed: [{ ns: 'editor', error: 'readonly' }], pending: { total: 0 } },
+    },
+    {
+      label: 'skills.failed',
+      report: { skills: { written: [], skipped: [], failed: [{ name: 'bad-skill', reason: 'EACCES' }] }, pending: { total: 0 } },
+    },
+  ]
+
+  for (const { label, report } of cases) {
+    const tree = await renderReport(report)
+    const errorBanners = findAll(tree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-error'))
+    const successBanners = findAll(tree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-success'))
+    assert.equal(errorBanners.length, 1, `${label} must trigger error banner`)
+    assert.equal(successBanners.length, 0, `${label} must not show success banner`)
+    assert.equal(textContent(errorBanners[0]), 'Import finished with issues')
+
+    if (label === 'skills.failed') {
+      const details = findAll(tree, (n) => n.type === 'details')
+      const skillFailBlock = details.find((d) => textContent(d).includes('Skill failures (1)'))
+      assert.ok(skillFailBlock, 'skills.failed DetailList should be rendered')
+      assert.equal(skillFailBlock.props.open, true, 'skills.failed DetailList should be expanded')
+      const items = findAll(skillFailBlock, (n) => n.type === 'li').map(textContent)
+      assert.deepEqual(items, ['bad-skill — EACCES'])
+    }
+  }
+
+  const cleanTree = await renderReport({ pending: { total: 0 } })
+  assert.equal(
+    findAll(cleanTree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-success')).length,
+    1,
+    'clean report should show success banner',
+  )
+})
+
+test('ReportView shows both issues banner and restart notice when restartRequired and hasIssues are both true', async () => {
+  const tree = await renderReport({
+    restartRequired: true,
+    failedInstalls: [{ name: 'pkg-missing', error: '404 Not Found' }],
+    skills: { written: [], skipped: [], failed: [{ name: 's1', reason: 'disk full' }] },
+    pending: { total: 1 },
+  })
+
+  const errorBanners = findAll(tree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-error'))
+  const warnBanners = findAll(tree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-warn'))
+  const successBanners = findAll(tree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-success'))
+
+  assert.equal(errorBanners.length, 1, 'issues banner must not be suppressed by restartRequired')
+  assert.equal(warnBanners.length, 1, 'restart banner must still be shown')
+  assert.equal(successBanners.length, 0, 'success banner must not be shown')
+  assert.equal(textContent(errorBanners[0]), 'Import finished with issues')
+  assert.match(textContent(warnBanners[0]), /Restart required/)
+})
