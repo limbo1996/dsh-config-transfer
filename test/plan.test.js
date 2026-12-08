@@ -655,3 +655,81 @@ test('buildPlan ignores null and non-object entries in malformed snapshots', asy
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('buildPlan applies preserveSecretFields when diffing configs and existing insert entries', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const base = makeCtx(profileDir)
+  const ctx = {
+    get(name) {
+      if (name !== 'configEditor') return base.get(name)
+      return {
+        configuration() {
+          return [
+            {
+              entry: { options: { id: 'cfg-secret', name: '@scope/cfg-secret' } },
+              override: {
+                endpoint: 'https://api.example.com',
+                apiKey: 'target-secret-key',
+                headers: { Authorization: 'Bearer target-token' },
+              },
+              inherited: {},
+            },
+            {
+              entry: { options: { id: 'insert-secret', name: '@scope/insert-secret' } },
+              override: {
+                mode: 'auto',
+                token: 'target-insert-token',
+              },
+              inherited: {},
+            },
+          ]
+        },
+      }
+    },
+  }
+  const payload = makePayload()
+  payload.profile.bundles = []
+  payload.profile.plugins = []
+  payload.profile.settings = []
+  payload.skills = { skills: [] }
+  payload.workspaces = []
+  payload.profile.inserts = [
+    {
+      id: 'insert-secret',
+      name: '@scope/insert-secret',
+      portable: true,
+      config: { mode: 'auto' },
+      redacted: [],
+    },
+  ]
+  payload.profile.configs = [
+    {
+      id: 'cfg-secret',
+      name: '@scope/cfg-secret',
+      config: { endpoint: 'https://api.example.com' },
+      redacted: [],
+    },
+  ]
+  try {
+    const built = await buildPlan(ctx, {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.equal(built.display.summary.configs, 0)
+    assert.equal(built.actions.configs.length, 0)
+
+    // Non-secret change still triggers an update.
+    payload.profile.configs[0].config.endpoint = 'https://api2.example.com'
+    const changed = await buildPlan(ctx, {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.equal(changed.display.summary.configs, 1)
+    assert.equal(changed.actions.configs[0].id, 'cfg-secret')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

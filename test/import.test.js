@@ -1143,3 +1143,144 @@ test('retryPending returns structured details and runImport merges initial retry
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('retryPending resets attempts to 0 when applied > 0 so partial progress avoids suspension', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  let liveCount = 1
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            const entries = []
+            for (let i = 1; i <= liveCount; i += 1) {
+              entries.push({
+                entry: { options: { id: `cfg-${i}`, name: `@scope/cfg-${i}` } },
+                override: {},
+                inherited: {},
+              })
+            }
+            return entries
+          },
+          async edit() {},
+        }
+      }
+      return undefined
+    },
+  }
+  try {
+    await writePending(homes, {
+      inserts: [],
+      configs: [
+        { id: 'cfg-1', name: '@scope/cfg-1', config: { n: 1 }, redacted: [] },
+        { id: 'cfg-2', name: '@scope/cfg-2', config: { n: 2 }, redacted: [] },
+      ],
+      settings: [],
+      rows: [],
+      attempts: 7,
+    })
+
+    // Attempt 8 succeeds on cfg-1 (applied: 1), so attempts resets to 0 instead of 8.
+    const partial = await retryPending(ctx, homes)
+    assert.equal(partial.applied, 1)
+    assert.equal(partial.total, 1)
+    assert.equal(partial.pending.attempts, 0)
+
+    // With no progress, attempts increments from 0 to 1.
+    const idle = await retryPending(ctx, homes)
+    assert.equal(idle.applied, 0)
+    assert.equal(idle.pending.attempts, 1)
+
+    // Once cfg-2 becomes live, it applies cleanly and clears pending.
+    liveCount = 2
+    const done = await retryPending(ctx, homes)
+    assert.equal(done.applied, 1)
+    assert.equal(done.total, 0)
+    assert.equal(await readPending(homes), undefined)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('runImport polls readiness until pending entry becomes live without waiting full timeout', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+
+  let installedAt = 0
+  const edited = []
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async installBundle() {
+            installedAt = Date.now()
+            return { application: 'applied', changed: true, version: '1.0.0' }
+          },
+        }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            // Entry becomes live ~150ms after installBundle completes.
+            if (installedAt > 0 && Date.now() - installedAt >= 120) {
+              return [
+                { entry: { options: { id: 'delayed-cfg', name: '@scope/delayed' } }, override: {}, inherited: {} },
+              ]
+            }
+            return []
+          },
+          async edit(entry, change) {
+            edited.push({ id: entry.options.id, next: change({}, {}) })
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const built = {
+    actions: {
+      installs: [{ name: '@scope/delayed', spec: '@scope/delayed@1.0.0', version: '1.0.0', enabled: true }],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [],
+      configs: [],
+      settings: [],
+      skills: [],
+      pending: {
+        inserts: [],
+        configs: [{ id: 'delayed-cfg', name: '@scope/delayed', config: { ready: true }, redacted: [] }],
+        settings: [],
+        rows: [],
+      },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+
+  try {
+    const start = Date.now()
+    const report = await runImport(ctx, homes, built, () => undefined)
+    const elapsed = Date.now() - start
+    assert.equal(report.pending.total, 0)
+    assert.deepEqual(edited, [{ id: 'delayed-cfg', next: { ready: true } }])
+    assert.deepEqual(report.configsApplied, [{ id: 'delayed-cfg', name: '@scope/delayed', changed: true }])
+    assert.ok(elapsed < 800, `expected early readiness exit, took ${elapsed}ms`)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
