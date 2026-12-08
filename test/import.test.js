@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runImport, retryPending } from '../lib/import.js'
 import { buildPlan } from '../lib/plan.js'
-import { readPending } from '../lib/pending.js'
+import { pendingPath, readPending } from '../lib/pending.js'
 
 function makeBuilt() {
   return {
@@ -365,6 +365,204 @@ test('pending rows with patchId:null or not-found failure stay pending before re
       { patchId: 'resolved-row-id', enabled: false },
       { patchId: 'known-row-id', enabled: false },
     ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('pending.json never persists target-machine plaintext secrets on transient insert, config, or setting failures', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  await writeFile(
+    patchPath,
+    [
+      '- insert:',
+      '    - id: mcp-one',
+      '      name: "@scope/mcp"',
+      '      config:',
+      '        mode: old',
+      '        apiKey: target-insert-apikey',
+      '        token: target-insert-token',
+      '    - id: mcp-group',
+      '      name: "@cordis/group"',
+      '      group: true',
+      '      config:',
+      '        - id: child-1',
+      '          name: "@scope/child"',
+      '          config:',
+      '            mode: old',
+      '            apiKey: target-group-secret',
+      '',
+    ].join('\n'),
+  )
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  let failWrites = true
+  const configEdits = []
+  const settingsUpdates = []
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath }
+      }
+      if (name === 'hmr') {
+        return {
+          async runExclusive(fn) {
+            if (failWrites) throw new Error('changed during reload')
+            return fn()
+          },
+        }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listBundles() {
+            return []
+          },
+          async listPlugins() {
+            return []
+          },
+        }
+      }
+      if (name === 'configEditor') {
+        return {
+          configuration() {
+            return [
+              {
+                entry: { options: { id: 'cfg-plugin', name: '@scope/cfg-plugin' } },
+                override: {
+                  mode: 'old',
+                  apiKey: 'target-config-apikey',
+                  secretToken: 'target-config-token',
+                },
+                inherited: {},
+              },
+            ]
+          },
+          async edit(entry, change) {
+            if (failWrites) throw new Error('entry no longer available')
+            configEdits.push({ id: entry.options.id, next: change({}, {}) })
+          },
+        }
+      }
+      if (name === 'settings') {
+        return {
+          describe() {
+            return [
+              {
+                ns: 'provider',
+                user: {
+                  model: 'old',
+                  apiKey: 'target-setting-apikey',
+                  token: 'target-setting-token',
+                },
+                revision: 2,
+              },
+            ]
+          },
+          async update(ns, section, revision) {
+            if (failWrites) throw new Error('service not-loaded')
+            settingsUpdates.push({ ns, section, revision })
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  const payload = {
+    format: 'dsh-config-transfer',
+    version: 1,
+    exportedAt: '2026-10-20T10:00:00.000Z',
+    source: { profile: 'desktop', platform: process.platform },
+    profile: {
+      name: 'desktop',
+      bundleOrder: [],
+      dependencies: {},
+      bundles: [],
+      plugins: [],
+      inserts: [
+        {
+          id: 'mcp-one',
+          name: '@scope/mcp',
+          portable: true,
+          config: { mode: 'new' },
+          redacted: [{ path: ['apiKey'], reason: 'credential field' }],
+        },
+        {
+          id: 'mcp-group',
+          name: '@cordis/group',
+          group: true,
+          portable: true,
+          config: [
+            {
+              id: 'child-1',
+              name: '@scope/child',
+              config: { mode: 'new' },
+            },
+          ],
+          redacted: [{ path: [0, 'config', 'apiKey'], reason: 'credential field' }],
+        },
+      ],
+      configs: [
+        {
+          id: 'cfg-plugin',
+          name: '@scope/cfg-plugin',
+          config: { mode: 'new' },
+          redacted: [],
+        },
+      ],
+      settings: [
+        {
+          ns: 'provider',
+          user: { model: 'new' },
+          redacted: [{ path: ['apiKey'], reason: 'credential field' }],
+        },
+      ],
+    },
+    skills: { skills: [] },
+    workspaces: [],
+  }
+  try {
+    const built = await buildPlan(ctx, homes, payload)
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.equal(report.pending.inserts, 2)
+    assert.equal(report.pending.configs, 1)
+    assert.equal(report.pending.settings, 1)
+
+    const rawPending = await readFile(pendingPath(homes), 'utf8')
+    for (const secret of [
+      'target-insert-apikey',
+      'target-insert-token',
+      'target-group-secret',
+      'target-config-apikey',
+      'target-config-token',
+      'target-setting-apikey',
+      'target-setting-token',
+    ]) {
+      assert.equal(rawPending.includes(secret), false, `pending.json must not contain ${secret}`)
+    }
+
+    // Retry once transient failures clear: target secrets must still be preserved when applied.
+    failWrites = false
+    const retried = await retryPending(ctx, homes, { resetAttempts: true })
+    assert.equal(retried.total, 0)
+    assert.equal(await readPending(homes), undefined)
+
+    const patchText = await readFile(patchPath, 'utf8')
+    assert.ok(patchText.includes('mode: new'))
+    assert.ok(patchText.includes('target-insert-apikey'))
+    assert.ok(patchText.includes('target-insert-token'))
+    assert.ok(patchText.includes('target-group-secret'))
+    assert.deepEqual(configEdits[0].next, {
+      mode: 'new',
+      apiKey: 'target-config-apikey',
+      secretToken: 'target-config-token',
+    })
+    assert.deepEqual(settingsUpdates[0].section, {
+      model: 'new',
+      apiKey: 'target-setting-apikey',
+      token: 'target-setting-token',
+    })
   } finally {
     await rm(root, { recursive: true, force: true })
   }
