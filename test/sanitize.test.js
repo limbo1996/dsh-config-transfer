@@ -305,3 +305,53 @@ test('stripDangerousKeys removes prototype-polluting keys', () => {
   assert.deepEqual(cleaned, { safe: { ok: 2 } })
   assert.equal({}.polluted, undefined)
 })
+
+test('stripDangerousKeys and sanitizeValue guard against extreme nesting and cycles', () => {
+  let deep = { leaf: 'ok' }
+  for (let i = 0; i < 1000; i += 1) {
+    deep = { child: deep }
+  }
+  assert.doesNotThrow(() => stripDangerousKeys(deep))
+  assert.doesNotThrow(() => sanitizeValue(deep))
+
+  const cyclic = { ok: 1 }
+  cyclic.self = cyclic
+  const stripped = stripDangerousKeys(cyclic)
+  assert.equal(stripped.ok, 1)
+  assert.equal(stripped.self, null)
+})
+
+test('preserveSecretFields tolerates cycles, deep nesting, and uncloneable runtime values', () => {
+  const current = {
+    apiKey: 'target-key',
+    handler: () => 'uncloneable',
+    tag: Symbol('meta'),
+    nested: {
+      secretToken: 'nested-secret',
+      badSecret: () => 'nope',
+    },
+  }
+  current.self = current
+  current.nested.loop = current.nested
+
+  const next = {
+    model: 'deepseek-flash',
+    callback: () => 'next-fn',
+  }
+  next.self = next
+
+  const merged = preserveSecretFields(next, current)
+  assert.equal(merged.model, 'deepseek-flash')
+  assert.equal(merged.apiKey, 'target-key')
+  assert.equal(merged.nested.secretToken, 'nested-secret')
+  assert.equal(merged.nested.badSecret, undefined)
+
+  let deepCurrent = { apiKey: 'deep-secret' }
+  let deepNext = { model: 'x' }
+  for (let i = 0; i < 1000; i += 1) {
+    deepCurrent = { child: deepCurrent }
+    deepNext = { child: deepNext }
+  }
+  assert.doesNotThrow(() => preserveSecretFields(deepNext, deepCurrent))
+  assert.doesNotThrow(() => preserveSecretFields({}, deepCurrent))
+})
