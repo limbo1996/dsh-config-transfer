@@ -177,3 +177,32 @@ test('updating an existing insert row converts !!js markers in all fields and sy
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test('empty and comment-only patch files are treated as empty lists while preserving comments', async () => {
+  for (const [label, content, expectedComment] of [
+    ['empty', '', null],
+    ['whitespace', '   \n\n', null],
+    ['comments-only', '# profile patch header\n# keep me\n', '# profile patch header'],
+    ['doc-marker-with-comment', '---\n# after marker\n', '# after marker'],
+  ]) {
+    const { dir, path } = await withTempFile(content)
+    try {
+      const document = await loadPatchDocument(path)
+      assert.deepEqual(await patchInsertRows(document), [], label)
+
+      const result = await applyInsertRows(document, [{ id: 'added', name: '@scope/added' }])
+      assert.equal(result.conflicts.length, 0, label)
+      assert.equal(result.changed, 1, label)
+      await commitPatchDocument(mockCtx, path, document)
+
+      const text = await readFile(path, 'utf8')
+      if (expectedComment !== null) {
+        assert.ok(text.includes(expectedComment), `${label}: expected comment to be preserved`)
+      }
+      const reloaded = await patchInsertRows(await loadPatchDocument(path))
+      assert.deepEqual(reloaded, [{ id: 'added', name: '@scope/added' }], label)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
