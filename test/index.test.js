@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply } from '../index.js'
+import { readPending, writePending } from '../lib/pending.js'
 
 function makeServices(profileDir) {
   return {
@@ -43,6 +44,8 @@ function makeServices(profileDir) {
 }
 
 function makeCtx(services, routes) {
+  const disposers = []
+  const listeners = new Map()
   const ctx = {
     get(name) {
       return services[name]
@@ -59,7 +62,9 @@ function makeCtx(services, routes) {
         },
         effect(callback) {
           const dispose = callback()
-          return typeof dispose === 'function' ? dispose : () => undefined
+          const fn = typeof dispose === 'function' ? dispose : () => undefined
+          disposers.push(fn)
+          return fn
         },
         get: ctx.get,
       })
@@ -67,10 +72,20 @@ function makeCtx(services, routes) {
     },
     effect(callback) {
       const dispose = callback()
-      return typeof dispose === 'function' ? dispose : () => undefined
+      const fn = typeof dispose === 'function' ? dispose : () => undefined
+      disposers.push(fn)
+      return fn
     },
-    on() {
-      return () => undefined
+    on(event, listener) {
+      if (!listeners.has(event)) listeners.set(event, new Set())
+      listeners.get(event).add(listener)
+      return () => listeners.get(event)?.delete(listener)
+    },
+    emit(event) {
+      for (const listener of listeners.get(event) ?? []) listener()
+    },
+    disposeAll() {
+      for (const fn of disposers.splice(0)) fn()
     },
     logger: { warn() {} },
   }
@@ -137,6 +152,164 @@ test('plan route validates malformed input', async () => {
   } finally {
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('disposing host plugin stops in-flight retry from rescheduling a zombie timer', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-index-dispose-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  await writeFile(join(profileDir, 'package.json'), '{"name":"dsh-profile-desktop"}')
+  const dshHome = join(root, 'dsh')
+  const homes = { dshHome, agentsHome: join(root, 'agents') }
+  await writePending(homes, {
+    attempts: 5,
+    inserts: [],
+    configs: [],
+    settings: [],
+    rows: [{ moduleName: 'missing-plugin', patchId: null, enabled: true }],
+  })
+
+  const previousHome = process.env.DSH_HOME
+  const previousAgents = process.env.DSH_AGENTS_HOME
+  process.env.DSH_HOME = dshHome
+  process.env.DSH_AGENTS_HOME = join(root, 'agents')
+
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const routes = new Map()
+  try {
+    let listPluginsCalls = 0
+    let resolveListPlugins
+    let listPluginsStarted
+    const startedPromise = new Promise((resolve) => {
+      listPluginsStarted = resolve
+    })
+
+    const services = makeServices(profileDir)
+    services.pluginManager.listPlugins = () => {
+      listPluginsCalls += 1
+      listPluginsStarted?.()
+      return new Promise((resolve) => {
+        resolveListPlugins = resolve
+      })
+    }
+
+    const ctx = makeCtx(services, routes)
+    apply(ctx)
+
+    // Fire the startup retry (2500ms) so retryPending is in-flight.
+    t.mock.timers.tick(2500)
+    await startedPromise
+    assert.equal(listPluginsCalls, 1)
+
+    // Unload plugin while retryPending is still awaiting listPlugins().
+    ctx.disposeAll()
+
+    // Let the in-flight retry finish with remaining pending rows.
+    resolveListPlugins([])
+    for (let i = 0; i < 200; i += 1) {
+      const current = await readPending(homes)
+      if (current?.attempts === 0) break
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+    assert.equal((await readPending(homes))?.attempts, 0)
+    await new Promise((resolve) => setImmediate(resolve))
+
+    // Advance past the 8000ms startup reschedule window; no zombie retry may fire.
+    t.mock.timers.tick(20000)
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(listPluginsCalls, 1)
+  } finally {
+    t.mock.timers.reset()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousAgents === undefined) delete process.env.DSH_AGENTS_HOME
+    else process.env.DSH_AGENTS_HOME = previousAgents
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('concurrent export and apply requests return 409 busy until export finishes', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-index-lock-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  await writeFile(join(profileDir, 'package.json'), '{"name":"dsh-profile-desktop"}')
+  const previousHome = process.env.DSH_HOME
+  const previousAgents = process.env.DSH_AGENTS_HOME
+  process.env.DSH_HOME = join(root, 'dsh')
+  process.env.DSH_AGENTS_HOME = join(root, 'agents')
+  const routes = new Map()
+  let ctx
+  try {
+    let releaseBundles
+    let bundlesStarted
+    let blockNext = true
+    const startedPromise = new Promise((resolve) => {
+      bundlesStarted = resolve
+    })
+
+    const services = makeServices(profileDir)
+    services.pluginManager.listBundles = () => {
+      if (!blockNext) return Promise.resolve([])
+      blockNext = false
+      bundlesStarted()
+      return new Promise((resolve) => {
+        releaseBundles = resolve
+      })
+    }
+
+    ctx = makeCtx(services, routes)
+    apply(ctx)
+
+    // Start first export and wait until it is inside collectSnapshot.
+    const firstExportPromise = routes
+      .get('/api/dsh-config-transfer/export')
+      .fetch(new Request('http://127.0.0.1/api/dsh-config-transfer/export'))
+    await startedPromise
+
+    // Concurrent export must fail with 409 busy.
+    const secondExport = await routes
+      .get('/api/dsh-config-transfer/export')
+      .fetch(new Request('http://127.0.0.1/api/dsh-config-transfer/export'))
+    assert.equal(secondExport.status, 409)
+    const secondBody = await secondExport.json()
+    assert.equal(secondBody.ok, false)
+    assert.equal(secondBody.code, 'busy')
+
+    // Concurrent apply must also fail with 409 busy.
+    const concurrentApply = await routes.get('/api/dsh-config-transfer/apply').fetch(
+      new Request('http://127.0.0.1/api/dsh-config-transfer/apply', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ format: 'dsh-config-transfer', version: 1 }),
+      }),
+    )
+    assert.equal(concurrentApply.status, 409)
+    const applyBody = await concurrentApply.json()
+    assert.equal(applyBody.ok, false)
+    assert.equal(applyBody.code, 'busy')
+
+    // Release first export and verify it succeeds and releases the lock.
+    releaseBundles([])
+    const firstExport = await firstExportPromise
+    assert.equal(firstExport.status, 200)
+    const firstBody = await firstExport.json()
+    assert.equal(firstBody.ok, true)
+
+    // Subsequent export should succeed now that exporting is false.
+    const thirdExport = await routes
+      .get('/api/dsh-config-transfer/export')
+      .fetch(new Request('http://127.0.0.1/api/dsh-config-transfer/export'))
+    assert.equal(thirdExport.status, 200)
+  } finally {
+    ctx?.disposeAll()
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousAgents === undefined) delete process.env.DSH_AGENTS_HOME
+    else process.env.DSH_AGENTS_HOME = previousAgents
     await rm(root, { recursive: true, force: true })
   }
 })

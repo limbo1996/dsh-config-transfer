@@ -88,7 +88,9 @@ function emptyCounts() {
 export function apply(ctx) {
   const homes = resolveHomes()
   let running = false
+  let exporting = false
   let retrying = false
+  let disposed = false
   let retryTimer
   let startupRetryAttempts = 0
 
@@ -110,15 +112,18 @@ export function apply(ctx) {
 
   const refreshPending = async () => {
     const pending = await readPending(homes)
+    if (disposed) return state.pending
     update({ pending: pendingCounts(pending) })
     return state.pending
   }
 
   const scheduleRetry = (delayMs, resetAttempts = false, startup = false) => {
+    if (disposed) return
     if (retryTimer !== undefined) clearTimeout(retryTimer)
     retryTimer = setTimeout(() => {
       retryTimer = undefined
-      if (running || retrying) {
+      if (disposed) return
+      if (running || retrying || exporting) {
         scheduleRetry(2000, resetAttempts, startup)
         return
       }
@@ -126,13 +131,16 @@ export function apply(ctx) {
       void (async () => {
         try {
           const result = await retryPending(ctx, homes, { resetAttempts })
+          if (disposed) return
           update({ pending: result.pending === undefined ? emptyCounts() : pendingCounts(result.pending) })
           if (startup && result.pending !== undefined && startupRetryAttempts < 3) {
             startupRetryAttempts += 1
             scheduleRetry(8000, false, true)
           }
         } catch (error) {
-          ctx.logger?.warn?.(`dsh-config-transfer: pending retry failed: ${error?.message ?? error}`)
+          if (!disposed) {
+            ctx.logger?.warn?.(`dsh-config-transfer: pending retry failed: ${error?.message ?? error}`)
+          }
         } finally {
           retrying = false
         }
@@ -149,6 +157,7 @@ export function apply(ctx) {
       const offChanged = ctx.on('plugin-manager/changed', () => scheduleRetry(2000))
       const offReload = ctx.on('app-boot/config-reload', () => scheduleRetry(1200))
       return () => {
+        disposed = true
         offChanged()
         offReload()
         if (retryTimer !== undefined) {
@@ -161,12 +170,13 @@ export function apply(ctx) {
   )
 
   const handleExport = async () => {
-    if (running || retrying) {
+    if (running || retrying || exporting) {
       return jsonResponse(
         { ok: false, code: 'busy', message: 'A sync operation is already running in this Harness process.' },
         409,
       )
     }
+    exporting = true
     try {
       const { snapshot, stats, warnings } = await collectSnapshot(ctx, homes)
       return jsonResponse({
@@ -179,6 +189,8 @@ export function apply(ctx) {
     } catch (error) {
       ctx.logger?.warn?.(`dsh-config-transfer: export failed: ${error?.message ?? error}`)
       return failure(error, 500)
+    } finally {
+      exporting = false
     }
   }
 
@@ -193,7 +205,7 @@ export function apply(ctx) {
   }
 
   const handleApply = async (request) => {
-    if (running || retrying) {
+    if (running || retrying || exporting) {
       return jsonResponse(
         { ok: false, code: 'busy', message: 'A sync operation is already running in this Harness process.' },
         409,
