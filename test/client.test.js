@@ -310,3 +310,102 @@ test('DetailList guards null/non-object items and renders both plan.conflicts an
 
   harness.unmount()
 })
+
+test('startPolling stops, unlocks UI, and informs user when host resets to idle without report', async () => {
+  let pollCount = 0
+  const harness = createClientHarness({
+    fetchImpl: async (url) => {
+      assert.equal(url, '/api/dsh-config-transfer/state')
+      pollCount += 1
+      if (pollCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            state: { phase: 'running', step: 1, total: 4, message: 'Installing plugins' },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          state: {
+            phase: 'idle',
+            report: null,
+            pending: { inserts: 0, configs: 0, settings: 0, rows: 0, total: 0 },
+          },
+        }),
+      }
+    },
+  })
+
+  harness.render()
+  await harness.flushMicrotasks()
+  const runningTree = harness.render()
+  assert.equal(harness.activeIntervalCount(), 1, 'polling should be active while running')
+  const runningButtons = findAll(runningTree, (n) => n.type === 'button')
+  assert.ok(runningButtons.length > 0 && runningButtons.every((b) => b.props.disabled === true), 'buttons should be disabled while running')
+
+  // Host restarts/reloads and /state returns idle
+  await harness.tickInterval()
+  const idleTree = harness.render()
+  assert.equal(harness.activeIntervalCount(), 0, 'polling should stop when phase resets to idle')
+  const unlockedButtons = findAll(idleTree, (n) => n.type === 'button')
+  assert.ok(unlockedButtons.length > 0 && unlockedButtons.every((b) => !b.props.disabled), 'buttons should be unlocked after idle reset')
+
+  const errorBanners = findAll(idleTree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-error'))
+  assert.equal(errorBanners.length, 1, 'should inform user that import was interrupted')
+  assert.match(textContent(errorBanners[0]), /restarted or reloaded/i)
+
+  harness.unmount()
+})
+
+test('startPolling stops and shows pending card when host resets to idle with pending items', async () => {
+  let pollCount = 0
+  const harness = createClientHarness({
+    fetchImpl: async () => {
+      pollCount += 1
+      if (pollCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            state: { phase: 'running', step: 2, total: 4, message: 'Applying configs' },
+          }),
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ok: true,
+          state: {
+            phase: 'idle',
+            report: null,
+            pending: { inserts: 1, configs: 2, settings: 0, rows: 0, total: 3 },
+          },
+        }),
+      }
+    },
+  })
+
+  harness.render()
+  await harness.flushMicrotasks()
+  harness.render()
+  assert.equal(harness.activeIntervalCount(), 1)
+
+  await harness.tickInterval()
+  const idleTree = harness.render()
+  assert.equal(harness.activeIntervalCount(), 0, 'polling should stop on idle with pending items')
+  const buttons = findAll(idleTree, (n) => n.type === 'button')
+  assert.ok(buttons.length > 0 && buttons.every((b) => !b.props.disabled), 'buttons should unlock')
+  assert.ok(textContent(idleTree).includes('Remaining after restart'), 'pending card should be visible')
+  const errorBanners = findAll(idleTree, (n) => n.props?.className?.includes('dsh-config-transfer-banner-error'))
+  assert.equal(errorBanners.length, 0, 'should not show error banner when pending items explain the state')
+
+  harness.unmount()
+})

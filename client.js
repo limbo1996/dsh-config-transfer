@@ -56,6 +56,8 @@ window.__ModuleLoader__.load({
       importDone: 'Import finished',
       importIssues: 'Import finished with issues',
       importFailed: 'Import failed',
+      importInterrupted:
+        'Import status was reset because the host restarted or reloaded. Check your configuration and retry if needed.',
       reportInstalled: 'Installed',
       reportFailedInstalls: 'Install failures',
       reportToggles: 'Plugin toggles',
@@ -134,6 +136,7 @@ window.__ModuleLoader__.load({
       importDone: '导入完成',
       importIssues: '导入完成，但有需要处理的问题',
       importFailed: '导入失败',
+      importInterrupted: '由于 Host 重启或重载，导入状态已重置。请检查当前配置，如有需要可重新导入。',
       reportInstalled: '已安装',
       reportFailedInstalls: '安装失败',
       reportToggles: '插件切换',
@@ -617,10 +620,21 @@ window.__ModuleLoader__.load({
           try {
             const data = await requestJson('/api/dsh-config-transfer/state')
             pollFailures.current = 0
-            applyState(data?.state)
-            if (data?.state?.phase === 'done' || data?.state?.phase === 'error') {
+            const rawState = data?.state ?? null
+            const nextState = rawState
+              ? (!rawState.pending && data?.pending ? { ...rawState, pending: data.pending } : rawState)
+              : (data?.pending ? { phase: 'idle', pending: data.pending } : null)
+            applyState(nextState)
+            const phase = nextState?.phase
+            if (phase !== 'running') {
               stopPolling()
               setBusy(null)
+              if (phase !== 'done' && phase !== 'error' && !nextState?.report) {
+                const pendingTotal = Number(nextState?.pending?.total ?? data?.pending?.total) || 0
+                if (pendingTotal === 0) {
+                  setError(t('importInterrupted'))
+                }
+              }
             }
           } catch (pollError) {
             pollFailures.current += 1
