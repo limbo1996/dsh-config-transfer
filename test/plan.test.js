@@ -533,3 +533,94 @@ test('installed third-party bundles with null installTarget fall back to source 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('updating an existing group:true insert row preserves array config and nested secrets', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(
+    join(profileDir, 'cordis.patch.yml'),
+    [
+      '- insert:',
+      '    - id: mcp-group',
+      '      name: "@cordis/group"',
+      '      group: true',
+      '      config:',
+      '        - id: child-a',
+      '          name: "@scope/child-a"',
+      '          config:',
+      '            mode: old',
+      '            apiKey: target-secret-a',
+      '        - id: child-b',
+      '          name: "@scope/child-b"',
+      '          config:',
+      '            url: "https://user:pass@example.com/api"',
+      '            token: target-token-b',
+      '',
+    ].join('\n'),
+  )
+  const payload = makePayload()
+  payload.profile.bundles = []
+  payload.profile.plugins = []
+  payload.profile.configs = []
+  payload.profile.settings = []
+  payload.skills = { skills: [] }
+  payload.workspaces = []
+  payload.profile.inserts = [
+    {
+      id: 'mcp-group',
+      name: '@cordis/group',
+      group: true,
+      portable: true,
+      config: [
+        {
+          id: 'child-a',
+          name: '@scope/child-a',
+          config: { mode: 'new' },
+        },
+        {
+          id: 'child-b',
+          name: '@scope/child-b',
+          config: { url: 'https://example.com/api' },
+        },
+      ],
+      redacted: [
+        { path: [0, 'config', 'apiKey'], reason: 'credential field' },
+        { path: [1, 'config', 'url'], reason: 'url credential' },
+      ],
+    },
+  ]
+  try {
+    const built = await buildPlan(makeCtx(profileDir), {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.equal(built.display.summary.inserts, 1)
+    assert.equal(built.display.conflicts.length, 0)
+    const updated = built.actions.inserts[0]
+    assert.equal(updated.group, true)
+    assert.ok(Array.isArray(updated.config), 'group config must remain an array')
+    assert.equal(updated.config.length, 2)
+    assert.deepEqual(updated.config[0], {
+      id: 'child-a',
+      name: '@scope/child-a',
+      config: { mode: 'new', apiKey: 'target-secret-a' },
+    })
+    assert.deepEqual(updated.config[1], {
+      id: 'child-b',
+      name: '@scope/child-b',
+      config: { url: 'https://user:pass@example.com/api', token: 'target-token-b' },
+    })
+
+    // Re-importing an unchanged group row (after secret restoration) emits no insert update.
+    payload.profile.inserts[0].config[0].config.mode = 'old'
+    const unchanged = await buildPlan(makeCtx(profileDir), {
+      dshHome: join(root, 'dsh'),
+      agentsHome: join(root, 'agents'),
+    }, payload)
+    assert.equal(unchanged.display.summary.inserts, 0)
+    assert.equal(unchanged.display.conflicts.length, 0)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
