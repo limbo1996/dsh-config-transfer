@@ -188,3 +188,98 @@ test('collectSnapshot exports config, insert rows, settings, bundles, and skills
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('collectSnapshot scrubs credentials from dependencies, bundle.source, and installTarget.spec', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-snapshot-creds-'))
+  const profileDir = join(root, 'profile')
+  const dshHome = join(root, 'dsh')
+  const agentsHome = join(root, 'agents')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(
+    join(profileDir, 'package.json'),
+    JSON.stringify({
+      name: 'dsh-profile-private',
+      dependencies: {
+        'private-git': 'git+https://alice:ghp_1234567890abcdef1234567890@github.com/org/private-git.git#main',
+        'private-tgz': 'https://user:s3cr3t@registry.example.com/pkg.tgz?token=abc123&ref=v1',
+        'token-in-path': 'https://example.com/ghp_1234567890abcdef1234567890/pkg.tgz',
+        'normal-pkg': '^1.2.3',
+      },
+      dsh: { profile: { bundles: ['private-git', 'private-tgz'] } },
+    }),
+  )
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listBundles() {
+            return [
+              {
+                name: 'private-git',
+                version: '1.0.0',
+                official: false,
+                availability: 'profile',
+                enabled: true,
+                installed: true,
+                source: 'git+https://alice:ghp_1234567890abcdef1234567890@github.com/org/private-git.git#main',
+                installTarget: {
+                  spec: 'git+https://alice:ghp_1234567890abcdef1234567890@github.com/org/private-git.git#main',
+                  version: '1.0.0',
+                },
+                rows: [],
+              },
+              {
+                name: 'private-tgz',
+                version: '2.0.0',
+                official: false,
+                availability: 'profile',
+                enabled: true,
+                installed: true,
+                source: 'https://user:s3cr3t@registry.example.com/pkg.tgz?token=abc123&ref=v1',
+                installTarget: null,
+                rows: [],
+              },
+            ]
+          },
+          async listPlugins() {
+            return []
+          },
+        }
+      }
+      return undefined
+    },
+  }
+  try {
+    const { snapshot } = await collectSnapshot(ctx, { dshHome, agentsHome })
+    const serialized = JSON.stringify(snapshot)
+    assert.equal(serialized.includes('ghp_1234567890abcdef1234567890'), false)
+    assert.equal(serialized.includes('s3cr3t'), false)
+    assert.equal(serialized.includes('abc123'), false)
+    assert.equal(
+      snapshot.profile.dependencies['private-git'],
+      'git+https://github.com/org/private-git.git#main',
+    )
+    assert.equal(
+      snapshot.profile.dependencies['private-tgz'],
+      'https://registry.example.com/pkg.tgz?ref=v1',
+    )
+    assert.equal(
+      snapshot.profile.dependencies['token-in-path'],
+      'https://example.com/***REDACTED***/pkg.tgz',
+    )
+    assert.equal(snapshot.profile.dependencies['normal-pkg'], '^1.2.3')
+
+    const gitBundle = snapshot.profile.bundles.find((b) => b.name === 'private-git')
+    assert.equal(gitBundle.source, 'git+https://github.com/org/private-git.git#main')
+    assert.equal(gitBundle.installTarget.spec, 'git+https://github.com/org/private-git.git#main')
+
+    const tgzBundle = snapshot.profile.bundles.find((b) => b.name === 'private-tgz')
+    assert.equal(tgzBundle.source, 'https://registry.example.com/pkg.tgz?ref=v1')
+    assert.equal(tgzBundle.installTarget.spec, 'https://registry.example.com/pkg.tgz?ref=v1')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
