@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { runImport, retryPending } from '../lib/import.js'
 import { buildPlan } from '../lib/plan.js'
-import { pendingPath, readPending } from '../lib/pending.js'
+import { pendingPath, readPending, writePending } from '../lib/pending.js'
 
 function makeBuilt() {
   return {
@@ -628,6 +628,58 @@ test('indexConfiguration never matches by name when three same-named plugin inst
     assert.equal(retried.applied, 0)
     assert.equal(retried.total, 1)
     assert.equal(edited.length, 1)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('retryPending preserves inserts when profileContext is unavailable and does not requeue applied rows on partial conflict', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  await writeFile(
+    patchPath,
+    '- insert:\n    - id: conflict-row\n      name: "@scope/original"\n      config: {}\n',
+  )
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+  await writePending(homes, {
+    inserts: [
+      { id: 'conflict-row', name: '@scope/different', config: { a: 1 }, portable: true },
+      { id: 'good-row', name: '@scope/good', config: { b: 2 }, portable: true },
+    ],
+    configs: [],
+    settings: [],
+    rows: [],
+    attempts: 0,
+  })
+  try {
+    // (a) When profileContext is unavailable, pending inserts must not be dropped.
+    const noProfileCtx = { get: () => undefined }
+    const first = await retryPending(noProfileCtx, homes, { resetAttempts: true })
+    assert.equal(first.applied, 0)
+    assert.equal(first.failed, 0)
+    assert.equal(first.total, 2)
+    const afterMissingProfile = await readPending(homes)
+    assert.equal(afterMissingProfile.inserts.length, 2)
+
+    // (b) When profileContext is available with a partial conflict, good-row is applied,
+    // applied/failed counts are accurate, and good-row is NOT re-queued.
+    const profileCtx = {
+      get(name) {
+        if (name === 'profileContext') return { dir: profileDir, patchPath }
+        return undefined
+      },
+    }
+    const second = await retryPending(profileCtx, homes, { resetAttempts: true })
+    assert.equal(second.applied, 1)
+    assert.equal(second.failed, 1)
+    assert.equal(second.total, 0)
+    assert.equal(await readPending(homes), undefined)
+    const patchText = await readFile(patchPath, 'utf8')
+    assert.ok(patchText.includes('good-row'))
+    assert.ok(patchText.includes('@scope/original'))
+    assert.equal(patchText.includes('@scope/different'), false)
   } finally {
     await rm(root, { recursive: true, force: true })
   }
