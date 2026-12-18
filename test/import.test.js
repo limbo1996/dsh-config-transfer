@@ -1383,3 +1383,83 @@ test('runImport and retryPending pass entryId to setPluginEnabled when entryId d
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('runImport adds actionable manual guidance when installBundle fails with incompatible-version', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async installBundle(spec) {
+            if (spec.startsWith('legacy-plugin')) {
+              return {
+                application: 'failed',
+                error: {
+                  code: 'incompatible-version',
+                  diagnostic: 'Plugin requires DSH ^0.2.0',
+                },
+              }
+            }
+            if (spec.startsWith('thrown-legacy')) {
+              const err = new Error('Plugin requires DSH ^0.2.0')
+              err.code = 'incompatible-version'
+              throw err
+            }
+            return { application: 'applied', changed: true, version: '1.0.0' }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const built = {
+    actions: {
+      installs: [
+        { name: 'legacy-plugin', spec: 'legacy-plugin@0.2.0', version: '0.2.0', enabled: true },
+        { name: 'thrown-legacy', spec: 'thrown-legacy@0.2.0', version: '0.2.0', enabled: true },
+        { name: 'ok-plugin', spec: 'ok-plugin@1.0.0', version: '1.0.0', enabled: true },
+      ],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [],
+      configs: [],
+      settings: [],
+      skills: [],
+      pending: { inserts: [], configs: [], settings: [], rows: [] },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+
+  try {
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.deepEqual(
+      report.installed.map((item) => item.name),
+      ['ok-plugin'],
+    )
+    assert.deepEqual(report.failedInstalls, [
+      { name: 'legacy-plugin', error: 'incompatible-version', diagnostic: 'Plugin requires DSH ^0.2.0' },
+      { name: 'thrown-legacy', error: 'Plugin requires DSH ^0.2.0', diagnostic: null },
+    ])
+    assert.equal(report.manual.length, 2)
+    assert.equal(report.manual[0].kind, 'install')
+    assert.equal(report.manual[0].name, 'legacy-plugin')
+    assert.ok(report.manual[0].detail.includes('dsh plugin allow-version'))
+    assert.equal(report.manual[1].kind, 'install')
+    assert.equal(report.manual[1].name, 'thrown-legacy')
+    assert.ok(report.manual[1].detail.includes('dsh plugin allow-version'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
