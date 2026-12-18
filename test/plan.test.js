@@ -845,3 +845,91 @@ test('buildPlan degrades ENOTDIR and EACCES in pathExists to warnings and skips 
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('buildPlan includes entryId on enableRows and disableRows when entryId differs from patchId', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-plan-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const base = makeCtx(profileDir)
+  const ctx = {
+    get(name) {
+      if (name !== 'pluginManager') return base.get(name)
+      return {
+        async listBundles() {
+          return []
+        },
+        async listPlugins() {
+          return [
+            {
+              entryId: 'entry-ui-theme-01',
+              patchId: 'ui-theme',
+              moduleName: '@deepseek-ai/dsh-client-ui-theme',
+              enabled: true,
+              fiberPhase: 'active',
+            },
+            {
+              entryId: 'entry-extra-02',
+              patchId: 'extra-plugin',
+              moduleName: '@scope/extra-plugin',
+              enabled: false,
+              fiberPhase: 'inactive',
+            },
+            {
+              patchId: 'legacy-plugin',
+              moduleName: '@scope/legacy-plugin',
+              enabled: false,
+              fiberPhase: 'inactive',
+            },
+          ]
+        },
+      }
+    },
+  }
+  const payload = makePayload()
+  payload.profile.bundles = []
+  payload.profile.inserts = []
+  payload.profile.configs = []
+  payload.profile.settings = []
+  payload.skills = { skills: [] }
+  payload.workspaces = []
+  payload.profile.plugins = [
+    { patchId: 'ui-theme', moduleName: '@deepseek-ai/dsh-client-ui-theme', enabled: false },
+    { patchId: 'extra-plugin', moduleName: '@scope/extra-plugin', enabled: true },
+    { patchId: 'legacy-plugin', moduleName: '@scope/legacy-plugin', enabled: true },
+  ]
+  try {
+    const built = await buildPlan(ctx, { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }, payload)
+    assert.deepEqual(built.actions.disableRows, [
+      {
+        entryId: 'entry-ui-theme-01',
+        patchId: 'ui-theme',
+        moduleName: '@deepseek-ai/dsh-client-ui-theme',
+        enabled: false,
+      },
+    ])
+    assert.deepEqual(built.actions.enableRows, [
+      {
+        entryId: 'entry-extra-02',
+        patchId: 'extra-plugin',
+        moduleName: '@scope/extra-plugin',
+        enabled: true,
+      },
+      {
+        entryId: 'legacy-plugin',
+        patchId: 'legacy-plugin',
+        moduleName: '@scope/legacy-plugin',
+        enabled: true,
+      },
+    ])
+    assert.deepEqual(built.display.disableRows, [
+      { patchId: 'ui-theme', moduleName: '@deepseek-ai/dsh-client-ui-theme' },
+    ])
+    assert.deepEqual(built.display.enableRows, [
+      { patchId: 'extra-plugin', moduleName: '@scope/extra-plugin' },
+      { patchId: 'legacy-plugin', moduleName: '@scope/legacy-plugin' },
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})

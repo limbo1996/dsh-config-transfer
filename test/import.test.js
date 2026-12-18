@@ -1284,3 +1284,102 @@ test('runImport polls readiness until pending entry becomes live without waiting
     await rm(root, { recursive: true, force: true })
   }
 })
+
+test('runImport and retryPending pass entryId to setPluginEnabled when entryId differs from patchId', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-config-transfer-import-'))
+  const profileDir = join(root, 'profile')
+  await mkdir(profileDir, { recursive: true })
+  await writeFile(join(profileDir, 'cordis.patch.yml'), '[]\n')
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'agents') }
+
+  let live = false
+  const toggled = []
+  const livePlugins = [
+    { entryId: 'entry-imm-1', patchId: 'patch-imm-1', moduleName: '@scope/immediate', enabled: true },
+    { entryId: 'entry-pend-by-patch', patchId: 'patch-pend-1', moduleName: '@scope/pending-by-patch', enabled: false },
+    { entryId: 'entry-pend-by-mod', patchId: 'patch-pend-2', moduleName: '@scope/pending-by-mod', enabled: true },
+    { patchId: 'patch-legacy-02x', moduleName: '@scope/legacy-02x', enabled: false },
+  ]
+  const ctx = {
+    get(name) {
+      if (name === 'profileContext') {
+        return { dir: profileDir, patchPath: join(profileDir, 'cordis.patch.yml') }
+      }
+      if (name === 'pluginManager') {
+        return {
+          async listPlugins() {
+            if (!live) return [livePlugins[0]]
+            return livePlugins
+          },
+          async setPluginEnabled(id, enabled) {
+            const currentList = live ? livePlugins : [livePlugins[0]]
+            const found = currentList.find((item) => (item.entryId ?? item.patchId) === id)
+            if (!found) {
+              return { application: 'failed', error: { code: 'not-found', diagnostic: null } }
+            }
+            toggled.push({ id, enabled })
+            return { application: 'applied', changed: true }
+          },
+        }
+      }
+      return undefined
+    },
+  }
+
+  const built = {
+    actions: {
+      installs: [],
+      enableBundles: [],
+      disableBundles: [],
+      inserts: [],
+      enableRows: [],
+      disableRows: [
+        {
+          entryId: 'entry-imm-1',
+          patchId: 'patch-imm-1',
+          moduleName: '@scope/immediate',
+          enabled: false,
+        },
+      ],
+      configs: [],
+      settings: [],
+      skills: [],
+      pending: {
+        inserts: [],
+        configs: [],
+        settings: [],
+        rows: [
+          { patchId: 'patch-pend-1', moduleName: '@scope/pending-by-patch', enabled: true },
+          { patchId: null, moduleName: '@scope/pending-by-mod', enabled: false },
+          { patchId: 'patch-legacy-02x', moduleName: '@scope/legacy-02x', enabled: true },
+        ],
+      },
+    },
+    display: { manual: [], conflicts: [], warnings: [], source: { profile: 'desktop' } },
+    input: { source: { exportedAt: '2026-10-20T10:00:00.000Z' } },
+  }
+
+  try {
+    // Immediate toggle uses entryId; pending rows stay queued until plugins are live.
+    const report = await runImport(ctx, homes, built, () => undefined)
+    assert.deepEqual(toggled, [{ id: 'entry-imm-1', enabled: false }])
+    assert.equal(report.rowChanges.length, 1)
+    assert.equal(report.pending.rows, 3)
+
+    // Once plugins are live, retryPending resolves live entryId (or patchId on DSH 0.2.x) for each row.
+    live = true
+    const retried = await retryPending(ctx, homes, { resetAttempts: true })
+    assert.equal(retried.applied, 3)
+    assert.equal(retried.failed, 0)
+    assert.equal(retried.total, 0)
+    assert.equal(await readPending(homes), undefined)
+    assert.deepEqual(toggled, [
+      { id: 'entry-imm-1', enabled: false },
+      { id: 'entry-pend-by-patch', enabled: true },
+      { id: 'entry-pend-by-mod', enabled: false },
+      { id: 'patch-legacy-02x', enabled: true },
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
