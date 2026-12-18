@@ -21,8 +21,10 @@ test('package name, bundle patch row, and client module id agree', async () => {
 
 test('publish metadata declares the supported DSH range and public access', async () => {
   const manifest = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'))
+  const market = JSON.parse(await readFile(join(root, 'market/index.json'), 'utf8'))
   assert.equal(manifest.engines.dsh, manifest.dsh.compatibility.dsh)
-  assert.match(manifest.engines.dsh, /^>=0\.2\.1-rc\.1 <0\.3\.0-0$/u)
+  assert.equal(manifest.engines.dsh, '>=0.2.1-rc.1')
+  assert.equal(market.plugins[0].versions[0].engines.dsh, manifest.engines.dsh)
   assert.equal(manifest.publishConfig.access, 'public')
   assert.ok(manifest.keywords.includes('dsh-plugin'))
   assert.ok(manifest.repository.url.includes('github.com'))
